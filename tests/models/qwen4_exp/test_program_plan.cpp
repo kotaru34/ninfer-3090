@@ -185,8 +185,10 @@ int main() {
         q4::ProgramOptions on = off;
         on.shared_expert_stream = true;
         check(q4::shared_expert_columns(on) == 1024, "the prefill chunk is the widest static call");
-        check(q4::plan_shared_expert_workspace(on, c) == op_capacity(1024),
-              "on plans exactly the Linear Op's capacity at the prefill chunk");
+        check(q4::plan_shared_expert_workspace(on, c) == ex::Forward::shared_expert_workspace_bytes(c, 1024),
+              "the plan uses the configuration bound at the prefill chunk");
+        check(q4::plan_shared_expert_workspace(on, c) >= op_capacity(1024),
+              "the plan covers every registered Linear Op at the prefill chunk");
         for (const std::int32_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 300, 4096}) {
             check(ex::Forward::shared_expert_workspace_bytes(c, t) >= op_capacity(t),
                   "the configuration's bound covers the Op's capacity at " + std::to_string(t) + " columns");
@@ -203,9 +205,11 @@ int main() {
             check(need <= ex::Forward::shared_expert_workspace_bytes(c, t),
                   "decode carve fits the configuration's bound");
         }
-        check(ex::Forward::shared_expert_scratch_bytes(block, 1, 1024) ==
-                  ops::linear_workspace_capacity_bytes(QType::GGML_IQ3_S, kShared, kHidden, ops::LinearPolicy::AllowA8, 1, 1024),
-              "the carve is the widest input's Q8_1 rows (gate/up), as the Op reports");
+        const auto prefill_need = std::max({std::size_t{256},
+            ops::linear_workspace_capacity_bytes(QType::GGML_IQ3_S, kShared, kHidden, ops::LinearPolicy::AllowA8, 1, 1024),
+            ops::linear_workspace_capacity_bytes(QType::GGML_Q8_0, kHidden, kShared, ops::LinearPolicy::AllowA8, 1, 1024)});
+        check(ex::Forward::shared_expert_scratch_bytes(block, 1, 1024) == prefill_need,
+              "prefill carve matches the maximum Linear Op capacity including tensor-core staging");
         check(ex::Forward::shared_expert_scratch_bytes(block, 1, 1024) <= q4::plan_shared_expert_workspace(on, c),
               "a block's carve fits the plan");
 
