@@ -1068,9 +1068,9 @@ void test_rejections() {
     expect(threw, "an unregistered head geometry is rejected");
     threw = false;
     try {
-        (void)ops::qsa_select_blocks_workspace_capacity_bytes(geometry(true), {262145}, 1, 1, exec);
+        (void)ops::qsa_select_blocks_workspace_capacity_bytes(geometry(true), {524289}, 1, 1, exec);
     } catch (const std::invalid_argument&) { threw = true; }
-    expect(threw, "an envelope beyond 262144 keys is rejected");
+    expect(threw, "an envelope beyond 524288 keys is rejected");
 
     // rope_positions must be exactly [T, 3] (axis-major); a same-numel [T, 1, 3] is interleaved.
     {
@@ -1131,6 +1131,12 @@ int run(bool small) {
         select_cases.push_back({"decode 8K blocks (32K keys)", {32767}});
         select_cases.push_back({"decode 32K blocks (128K keys)", {131071}});
         select_cases.push_back({"decode 65K blocks (262K keys)", {262143}});
+        select_cases.push_back({"decode first block beyond native", {262147}});
+        select_cases.push_back({"decode 128K blocks (512K keys)", {524287}});
+        select_cases.push_back({"decode ties at 512K", {524287}, Keys::Ties, 97});
+        std::vector<std::int32_t> extended(129);
+        std::iota(extended.begin(), extended.end(), 524288 - 129);
+        select_cases.push_back({"prefill beyond native, two groups", extended});
         select_cases.push_back({"decode small context, 262K envelope", {3000}, Keys::Random, 0, 262144});
         select_cases.push_back({"prefill 300 across the budget", straddle});
         select_cases.push_back({"prefill 129 columns (two groups)", wide});

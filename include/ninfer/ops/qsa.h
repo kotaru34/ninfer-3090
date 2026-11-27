@@ -47,7 +47,7 @@ struct QsaExecutionEnvelope {
     std::uint32_t max_visible_keys = 0;
 };
 
-inline constexpr std::uint32_t kQsaMaximumVisibleKeys = 262144;
+inline constexpr std::uint32_t kQsaMaximumVisibleKeys = 524288;
 
 /**
  * Shared definitions.
