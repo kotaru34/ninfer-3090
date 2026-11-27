@@ -75,7 +75,7 @@ constexpr double kTheta    = 1.0e7;
 constexpr float kEps       = 1.0e-6F;
 constexpr std::uint16_t kCanary = 0x7fc1;
 
-ops::QsaIndexerGeometry geometry(bool unit_offset) {
+ops::QsaIndexerGeometry geometry(bool unit_offset, const ops::YarnSchedule64* yarn = nullptr) {
     return {.index_heads      = kIndexHeads,
             .index_head_dim   = kDi,
             .rotary_dim       = kRotary,
@@ -83,7 +83,8 @@ ops::QsaIndexerGeometry geometry(bool unit_offset) {
             .budget_tokens    = kBudget,
             .theta            = static_cast<float>(kTheta),
             .eps              = kEps,
-            .unit_offset_norm = unit_offset};
+            .unit_offset_norm = unit_offset,
+            .yarn             = yarn};
 }
 
 constexpr ops::AttentionHeadGeometry kHeads{.head_dim = kD, .query_heads = kHq, .kv_heads = kHkv};
@@ -209,12 +210,24 @@ std::vector<double> normalize(const std::vector<double>& x, const std::vector<st
 
 using Rope = std::array<int, 3>;
 
-void rotate(std::vector<double>& x, const Rope& rope) {
+void rotate(std::vector<double>& x, const Rope& rope, bool yarn = false) {
     constexpr int half = kRotary / 2;
     for (int i = 0; i < half; ++i) {
-        const double inv   = std::pow(kTheta, -2.0 * i / kRotary);
+        double inv = std::pow(kTheta, -2.0 * i / kRotary);
+        double amplitude = 1.0;
+        if (yarn) {
+            const double pi = std::acos(-1.0);
+            const auto corr = [&](double beta) {
+                return kRotary * std::log(262144.0 / (2.0 * pi * beta)) / (2.0 * std::log(kTheta));
+            };
+            const double lo = std::max(0.0, std::floor(corr(32.0)));
+            const double hi = std::min(double(kRotary - 1), std::ceil(corr(1.0)));
+            const double ramp = std::clamp((i - lo) / (hi - lo), 0.0, 1.0);
+            inv *= 1.0 - 0.5 * ramp;
+            amplitude = 1.0 + 0.1 * std::log(2.0);
+        }
         const double angle = rope[i % 3] * inv;
-        const double c = std::cos(angle), s = std::sin(angle);
+        const double c = amplitude * std::cos(angle), s = amplitude * std::sin(angle);
         const double a = x[i], b = x[i + half];
         x[i]        = a * c - b * s;
         x[i + half] = a * s + b * c;
@@ -224,7 +237,8 @@ void rotate(std::vector<double>& x, const Rope& rope) {
 // ------------------------------------------------------------------------------- index query
 
 void test_index_query(int columns, bool unit_offset, int max_position, bool text_axes,
-                      std::uint32_t seed) {
+                      std::uint32_t seed, bool yarn = false) {
+    const auto schedule = ops::yarn_schedule64(kTheta, 262144, 2.0);
     std::mt19937 rng(seed);
     const auto q      = random_bf16(rng, static_cast<std::size_t>(kDi) * kIndexHeads * columns, 2.0);
     const auto weight = random_bf16(rng, kDi, unit_offset ? 0.3 : 1.0);
@@ -233,13 +247,13 @@ void test_index_query(int columns, bool unit_offset, int max_position, bool text
     for (int c = 0; c < columns; ++c) {
         const int p = position(rng);
         for (int a = 0; a < 3; ++a) {
-            rope[static_cast<std::size_t>(a) * columns + c] = text_axes ? p : position(rng);
+            rope[static_cast<std::size_t>(a) * columns + c] = yarn && c == columns - 1 ? max_position - a : (text_axes ? p : position(rng));
         }
     }
     DeviceBuffer dq = upload(q), dw = upload(weight), dp = upload(rope);
     Tensor tq(dq.p, DType::BF16, {kDi, kIndexHeads, columns});
     ops::qsa_index_query(Tensor(dp.p, DType::I32, {columns, 3}), Tensor(dw.p, DType::BF16, {kDi}),
-                         geometry(unit_offset), tq, nullptr);
+                         geometry(unit_offset, yarn ? &schedule : nullptr), tq, nullptr);
     t::cuda_synchronize();
     const auto got = t::from_device_bf16(dq, q.size());
     std::vector<double> ref;
@@ -251,14 +265,14 @@ void test_index_query(int columns, bool unit_offset, int max_position, bool text
                 x[d] = from_bf16(q[(static_cast<std::size_t>(c) * kIndexHeads + h) * kDi + d]);
             }
             auto out = normalize(x, weight, unit_offset);
-            rotate(out, {rope[c], rope[columns + c], rope[2 * static_cast<std::size_t>(columns) + c]});
+            rotate(out, {rope[c], rope[columns + c], rope[2 * static_cast<std::size_t>(columns) + c]}, yarn);
             ref.insert(ref.end(), out.begin(), out.end());
         }
     }
     g_failures += t::verify_reduction("qsa_index_query T=" + std::to_string(columns) +
                                           (unit_offset ? " unit-offset" : " plain") +
                                           " max_pos=" + std::to_string(max_position) +
-                                          (text_axes ? " text" : " mrope"),
+                                          (text_axes ? " text" : " mrope") + (yarn ? " YaRN2" : ""),
                                       got, ref, kIndexVectorCriterion);
 }
 
@@ -269,9 +283,11 @@ struct PoolCase {
     int first = 0;           // the sequence's first position handled by calls
     std::vector<int> widths; // consecutive calls
     bool unit_offset = true;
+    bool yarn = false;
 };
 
 void test_pool(const PoolCase& c, std::uint32_t seed) {
+    const auto schedule = ops::yarn_schedule64(kTheta, 262144, 2.0);
     std::mt19937 rng(seed);
     int end = c.first;
     for (const int w : c.widths) { end += w; }
@@ -315,7 +331,7 @@ void test_pool(const PoolCase& c, std::uint32_t seed) {
                      db = upload(block_start);
         ops::qsa_pool_keys(Tensor(dk.p, DType::BF16, {kDi, width}), Tensor(dp.p, DType::I32, {width}),
                            Tensor(dr.p, DType::I32, {width, 3}), Tensor(db.p, DType::I32, {3}),
-                           Tensor(d_weight.p, DType::BF16, {kDi}), geometry(c.unit_offset),
+                           Tensor(d_weight.p, DType::BF16, {kDi}), geometry(c.unit_offset, c.yarn ? &schedule : nullptr),
                            Tensor(d_table.p, DType::I32, {pages}), tail_tensor, pooled, nullptr);
         t::cuda_synchronize();
         start += width;
@@ -345,7 +361,7 @@ void test_pool(const PoolCase& c, std::uint32_t seed) {
             mean[d] = from_bf16(to_bf16(sum / kR));
         }
         auto ref = normalize(mean, weight, c.unit_offset);
-        rotate(ref, rope[kR * b]);
+        rotate(ref, rope[kR * b], c.yarn);
         const int token = kR * b;
         const std::size_t at = (static_cast<std::size_t>(table[token / kPage]) * kPage + token % kPage) * kSlot;
         for (int d = 0; d < kDi; ++d) {
@@ -1098,6 +1114,7 @@ int run(bool small) {
     // Index query: plain and unit-offset gains, text and distinct-axis positions up to 2^18.
     test_index_query(1, true, 8191, true, 1);
     test_index_query(7, false, 262143, false, 2);
+    test_index_query(17, true, 524287, false, 51, true);
     if (!small) {
         test_index_query(300, true, 262143, false, 3);
         test_index_query(2048, false, 131071, true, 4);
@@ -1106,6 +1123,7 @@ int run(bool small) {
     // Pooled keys: aligned and unaligned starts, decode steps, blocks straddling calls.
     test_pool({"aligned prefill then decode", 0, {64, 1, 1, 1, 1, 3, 2, 5}, true}, 10);
     test_pool({"unaligned start, odd widths", 4002, {1, 2, 3, 1, 7, 64, 1}, false}, 11);
+    test_pool({"YaRN 2x near 512K", 524274, {1, 2, 3, 8}, true, true}, 52);
     if (!small) { test_pool({"one wide call", 37, {2048 + 5}, true}, 12); }
 
     // Selection.
