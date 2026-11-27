@@ -616,10 +616,17 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     if (o.max_context == 0 || o.prefill_chunk == 0) {
         throw std::invalid_argument("Qwen3.8-Flash-Next: max_context and prefill_chunk must be nonzero");
     }
-    if (o.max_context > c.max_position_embeddings) {
+    if (o.yarn_factor != 1.0 && o.yarn_factor != 2.0) {
+        throw std::invalid_argument("Flash-Next YaRN: only factors 1 and 2 are supported");
+    }
+    if (o.yarn_factor > 1.0 && (c.rope.rotary_dim != 64 || c.attention.head_dim != 256)) {
+        throw std::invalid_argument("Flash-Next YaRN: requires D256/R64");
+    }
+    if (o.max_context > std::uint64_t(c.max_position_embeddings) * static_cast<unsigned>(o.yarn_factor) ||
+        o.max_context > ops::kQsaMaximumVisibleKeys) {
         throw std::invalid_argument("Qwen3.8-Flash-Next: max_context " + std::to_string(o.max_context) +
                                     " exceeds the model's " + std::to_string(c.max_position_embeddings) +
-                                    " positions");
+                                    " native positions (enable Tethys YaRN for extension)");
     }
     if (public_tokens == 0 || public_tokens > c.vocab_size) {
         throw std::invalid_argument("Qwen3.8-Flash-Next: the tokenizer's domain exceeds the vocabulary");
@@ -1405,6 +1412,7 @@ public:
                                       .hc_fused_read         = options_.hc_fused_read,
                                       .ggml_decode_mma       = options_.ggml_decode_mma,
                                       .steering = steering_table_.directions != nullptr ? &steering_table_ : nullptr};
+        out.yarn_factor = options_.yarn_factor;
         if (draft_head_ids_ != nullptr) {
             out.draft_head     = draft_head_weight_;
             out.draft_head_ids = draft_head_ids_;
@@ -3395,6 +3403,13 @@ private:
                                       std::uint64_t(plan_.drafts), std::uint64_t(plan_.kv.layers.size()),
                                       std::uint64_t(options_.vision)}) {
             tag = (tag ^ v) * 1099511628211ULL;
+        }
+        if (options_.yarn_factor > 1.0) {
+            for (const std::uint64_t v : {std::uint64_t{0x5941524e00000001ULL},
+                                          std::uint64_t(c_.max_position_embeddings),
+                                          std::uint64_t(options_.yarn_factor)}) {
+                tag = (tag ^ v) * 1099511628211ULL;
+            }
         }
         identity_tag_ = static_cast<std::uint32_t>(tag ^ (tag >> 32));
         derive_steering_tags();

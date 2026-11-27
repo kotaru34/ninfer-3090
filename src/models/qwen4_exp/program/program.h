@@ -388,6 +388,7 @@ struct ProgramOptions {
     std::vector<std::shared_ptr<const SteeringVector>> steering;
     int device                    = 0;
     std::uint32_t max_context     = 0;
+    double yarn_factor           = 1.0;
     std::uint32_t max_concurrency = 1;
     std::uint32_t prefill_chunk   = 1024;
     bool use_cuda_graph           = true;
