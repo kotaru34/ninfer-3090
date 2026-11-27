@@ -6,6 +6,7 @@
 // and splits it into four single-sequence Ops with the selection as an explicit tensor between them.
 
 #include "ninfer/ops/attention_geometry.h"
+#include "ninfer/ops/rope_yarn.h"
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -36,6 +37,7 @@ struct QsaIndexerGeometry {
     float theta                 = 0.0F;
     float eps                   = 0.0F;
     bool unit_offset_norm       = false;
+    const YarnSchedule64* yarn = nullptr; // Host-only schedule.
 };
 
 /**
