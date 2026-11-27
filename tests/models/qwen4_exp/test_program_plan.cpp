@@ -187,15 +187,22 @@ int main() {
         check(q4::shared_expert_columns(on) == 1024, "the prefill chunk is the widest static call");
         check(q4::plan_shared_expert_workspace(on, c) == op_capacity(1024),
               "on plans exactly the Linear Op's capacity at the prefill chunk");
-        for (const std::int32_t t : {1, 8, 9, 300, 4096}) {
+        for (const std::int32_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 300, 4096}) {
             check(ex::Forward::shared_expert_workspace_bytes(c, t) >= op_capacity(t),
                   "the configuration's bound covers the Op's capacity at " + std::to_string(t) + " columns");
         }
 
         // The carve a block takes: the Op's capacity over its three Linears (never empty).
         const ex::MoeParameters block = shared_expert(QType::GGML_IQ3_S, QType::GGML_Q8_0);
-        check(ex::Forward::shared_expert_scratch_bytes(block, 1, 8) == 256,
-              "decode widths take no Linear scratch (the carve is 256 bytes)");
+        for (std::int32_t t = 1; t <= 8; ++t) {
+            const auto need = std::max({std::size_t{256},
+                ops::linear_workspace_capacity_bytes(QType::GGML_IQ3_S, kShared, kHidden, ops::LinearPolicy::AllowA8, 1, t),
+                ops::linear_workspace_capacity_bytes(QType::GGML_Q8_0, kHidden, kShared, ops::LinearPolicy::AllowA8, 1, t)});
+            check(ex::Forward::shared_expert_scratch_bytes(block, 1, t) == need,
+                  "decode carve matches the Linear Op, including staged decode");
+            check(need <= ex::Forward::shared_expert_workspace_bytes(c, t),
+                  "decode carve fits the configuration's bound");
+        }
         check(ex::Forward::shared_expert_scratch_bytes(block, 1, 1024) ==
                   ops::linear_workspace_capacity_bytes(QType::GGML_IQ3_S, kShared, kHidden, ops::LinearPolicy::AllowA8, 1, 1024),
               "the carve is the widest input's Q8_1 rows (gate/up), as the Op reports");
