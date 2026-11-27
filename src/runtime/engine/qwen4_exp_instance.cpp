@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -371,6 +372,16 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     auto plan      = models::qwen4_exp::plan_load(reader, mtp, vision, next.hot_embedding_rows != 0, partial);
     binding.complete();
     const auto& config = plan.config();
+    const auto native_context = config.max_position_embeddings;
+    const char* yarn_env = std::getenv("NINFER_TETHYS_YARN_FACTOR");
+    const std::string yarn_setting = yarn_env ? yarn_env : "1";
+    if (yarn_setting != "1" && yarn_setting != "2") {
+        throw std::invalid_argument("NINFER_TETHYS_YARN_FACTOR must be 1 or 2");
+    }
+    const double yarn_factor = yarn_setting == "2" ? 2.0 : 1.0;
+    if (yarn_factor > 1.0) {
+        report("Flash-Next: experimental Tethys YaRN 2x, native " + std::to_string(native_context));
+    }
     // The refusal-steering vectors (--graft): read and checked before anything is pinned or loaded.
     std::vector<std::shared_ptr<const models::qwen4_exp::SteeringVector>> steering;
     for (const GraftSource& source : options.grafts) {
@@ -387,6 +398,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     program_options.steering        = steering;
     program_options.device          = device.device;
     program_options.max_context     = options.max_context;
+    program_options.yarn_factor     = yarn_factor;
     program_options.max_concurrency = options.max_concurrency;
     program_options.prefill_chunk   = options.prefill_chunk;
     program_options.use_cuda_graph  = options.use_cuda_graph;
@@ -801,6 +813,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     summary.device_object_count  = stats.device_object_count;
     summary.host_object_count    = stats.host_object_count;
     summary.weight_formats       = {"ggml_blocks_v1", "ggml_expert_record_v1", "bf16", "fp32"};
+    if (yarn_factor > 1.0) {
+        summary.prefill_signature += "tethys-yarn-v1-2x-native-" + std::to_string(native_context);
+    }
     // One WARN line once the engine is ready (the startup log prints load.warnings).
     if (!store_start.store_on) { summary.warnings.push_back(store_start.warning); }
     return {.instance = std::move(instance), .load = std::move(summary), .context_store_on = store_start.store_on,
