@@ -214,7 +214,7 @@ bool Forward::ggml_decode_mma_aligned(const LinearParameters& p) noexcept {
            reinterpret_cast<std::uintptr_t>(p.weight.qdata) % 16 == 0;
 }
 
-ops::QsaIndexerGeometry qsa_geometry(const TextConfig& c) {
+ops::QsaIndexerGeometry qsa_geometry(const TextConfig& c, const ops::YarnSchedule64* yarn) {
     return {.index_heads      = dim(c.qsa.index_heads),
             .index_head_dim   = dim(c.qsa.index_head_dim),
             .rotary_dim       = dim(c.rope.rotary_dim),
@@ -222,7 +222,8 @@ ops::QsaIndexerGeometry qsa_geometry(const TextConfig& c) {
             .budget_tokens    = dim(c.qsa.budget),
             .theta            = c.rope.theta,
             .eps              = c.rms_norm_eps,
-            .unit_offset_norm = true};
+            .unit_offset_norm = true,
+            .yarn = yarn};
 }
 
 Forward::SideStream::SideStream() {
@@ -281,6 +282,9 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
       moe_fused_route_(options.moe_fused_route), hc_int8_(options.hc_int8), hc_fused_read_(options.hc_fused_read),
       ggml_decode_mma_(options.ggml_decode_mma), steering_(options.steering), draft_head_(options.draft_head),
       draft_head_ids_(options.draft_head_ids) {
+    if (options.yarn_factor > 1.0) {
+        yarn_.emplace(ops::yarn_schedule64(config_.rope.theta, config_.max_position_embeddings, options.yarn_factor));
+    }
     require_hc_int8(parameters_, hc_int8_, hc_fused_read_);
     require_ggml_decode_mma(parameters_, ggml_decode_mma_);
     require_steering(parameters_, steering_);
@@ -315,6 +319,9 @@ Forward::Forward(const Parameters& parameters, DeviceContext& device, WorkspaceA
       moe_fused_route_(options.moe_fused_route), hc_int8_(options.hc_int8), hc_fused_read_(options.hc_fused_read),
       ggml_decode_mma_(options.ggml_decode_mma), steering_(options.steering), draft_head_(options.draft_head),
       draft_head_ids_(options.draft_head_ids) {
+    if (options.yarn_factor > 1.0) {
+        yarn_.emplace(ops::yarn_schedule64(config_.rope.theta, config_.max_position_embeddings, options.yarn_factor));
+    }
     require_hc_int8(parameters_, hc_int8_, hc_fused_read_);
     require_ggml_decode_mma(parameters_, ggml_decode_mma_);
     require_steering(parameters_, steering_);
@@ -1038,12 +1045,17 @@ Tensor Forward::attention(const AttentionParameters& p, const Tensor& x, std::ui
     // take the frontend's grid positions, later tokens their index plus the prompt's rope delta; a
     // text token's equal axes give the 1-D rotation bit for bit, as the kernel computes
     // position[axis] * frequency), in one launch where the shapes allow.
-    ops::rmsnorm_pair_rope(q, p.query_norm, qn, k, p.key_norm, kn, config_.rms_norm_eps, batch.rope_positions,
+    if (yarn_) {
+        ops::rmsnorm_pair(q, p.query_norm, qn, k, p.key_norm, kn, config_.rms_norm_eps, true, s);
+        ops::rope_yarn(batch.rope_positions, *yarn_, qn, &kn, device_.execution_view());
+    } else {
+        ops::rmsnorm_pair_rope(q, p.query_norm, qn, k, p.key_norm, kn, config_.rms_norm_eps, batch.rope_positions,
                            dim(config_.rope.rotary_dim), config_.rope.theta, device_.execution_view());
+    }
 
     const PagedKVLayerView& cache = kv_.layers.at(index);
     ops::kv_cache_append(kn, v, batch.positions, cache, s);
-    const auto geometry = qsa_geometry(config_);
+    const auto geometry = qsa_geometry(config_, yarn_ ? &*yarn_ : nullptr);
     // Verification pools from a copy of the live tail (and advances the copy).
     Tensor tail = batch.verify != nullptr ? batch.verify->qsa_tails.at(index) : state_.qsa_tails.at(index);
     ops::qsa_pool_keys(ik, batch.positions, batch.rope_positions, batch.block_start_rope, p.index_key_norm, geometry,
@@ -1398,8 +1410,9 @@ Tensor Forward::attention_rows(const AttentionParameters& p, const Tensor& x, st
         ops::rmsnorm_pair(q.view({D, NH * B}), p.query_norm, qn_rows, k.view({D, KVH * B}), p.key_norm,
                           kn_rows, config_.rms_norm_eps, true, s);
     }
-    ops::rope(batch.rope_positions, dim(config_.rope.rotary_dim), config_.rope.theta, qn, kn, device_.execution_view());
-    const auto geometry = qsa_geometry(config_);
+    if (yarn_) ops::rope_yarn(batch.rope_positions, *yarn_, qn, &kn, device_.execution_view());
+    else ops::rope(batch.rope_positions, dim(config_.rope.rotary_dim), config_.rope.theta, qn, kn, device_.execution_view());
+    const auto geometry = qsa_geometry(config_, yarn_ ? &*yarn_ : nullptr);
     ops::qsa_index_query(batch.rope_positions, p.index_query_norm, geometry, iq, s);
     const std::int32_t top = dim(config_.qsa.budget / config_.qsa.compress_ratio);
     Tensor selected = work_->alloc(DType::I32, {top, B});
@@ -1652,8 +1665,9 @@ Tensor Forward::attention_rows_verify(const AttentionParameters& p, const Tensor
         ops::rmsnorm_pair(q.view({D, NH * T}), p.query_norm, qn_rows, k.view({D, KVH * T}), p.key_norm,
                           kn_rows, config_.rms_norm_eps, true, s);
     }
-    ops::rope(batch.rope_positions, dim(config_.rope.rotary_dim), config_.rope.theta, qn, kn, device_.execution_view());
-    const auto geometry = qsa_geometry(config_);
+    if (yarn_) ops::rope_yarn(batch.rope_positions, *yarn_, qn, &kn, device_.execution_view());
+    else ops::rope(batch.rope_positions, dim(config_.rope.rotary_dim), config_.rope.theta, qn, kn, device_.execution_view());
+    const auto geometry = qsa_geometry(config_, yarn_ ? &*yarn_ : nullptr);
     const std::int32_t top = dim(config_.qsa.budget / config_.qsa.compress_ratio);
     Tensor out = work_->alloc(DType::BF16, {D, NH, T});
     const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(D)));
@@ -1754,10 +1768,11 @@ Tensor Forward::mtp_attention(const MtpParameters& p, const Tensor& x, const Mtp
         Tensor kn_rows = kn.view({D, KVH * T});
         ops::rmsnorm(k.view({D, KVH * T}), p.key_norm, config_.rms_norm_eps, true, kn_rows, s);
     }
-    const auto geometry = qsa_geometry(config_);
+    const auto geometry = qsa_geometry(config_, yarn_ ? &*yarn_ : nullptr);
     Tensor tail         = call.tail;
     if (call.kv_only) {
-        ops::rope(call.rope_positions, dim(config_.rope.rotary_dim), config_.rope.theta, kn, device_.execution_view());
+        if (yarn_) ops::rope_yarn(call.rope_positions, *yarn_, kn, nullptr, device_.execution_view());
+        else ops::rope(call.rope_positions, dim(config_.rope.rotary_dim), config_.rope.theta, kn, device_.execution_view());
         ops::kv_cache_append(kn, v, call.positions, m.kv, s);
         ops::qsa_pool_keys(ik, call.positions, call.rope_positions, call.block_start_rope, p.index_key_norm, geometry,
                            kv_.block_table, tail, m.pooled, s);
@@ -1776,7 +1791,8 @@ Tensor Forward::mtp_attention(const MtpParameters& p, const Tensor& x, const Mtp
         Tensor qn_rows = qn.view({D, NH * T});
         ops::rmsnorm(q.view({D, NH * T}), p.query_norm, config_.rms_norm_eps, true, qn_rows, s);
     }
-    ops::rope(call.rope_positions, dim(config_.rope.rotary_dim), config_.rope.theta, qn, kn, device_.execution_view());
+    if (yarn_) ops::rope_yarn(call.rope_positions, *yarn_, qn, &kn, device_.execution_view());
+    else ops::rope(call.rope_positions, dim(config_.rope.rotary_dim), config_.rope.theta, qn, kn, device_.execution_view());
     ops::kv_cache_append(kn, v, call.positions, m.kv, s);
     ops::qsa_pool_keys(ik, call.positions, call.rope_positions, call.block_start_rope, p.index_key_norm, geometry,
                        kv_.block_table, tail, m.pooled, s);

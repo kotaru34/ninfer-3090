@@ -407,6 +407,7 @@ struct ForwardOptions {
     // speculation then drafts without the direction and the target's verification, which does apply
     // it, accepts fewer drafts, never different tokens.
     const SteeringTable* steering = nullptr;
+    double yarn_factor = 1.0;
 };
 
 class Forward {
@@ -622,6 +623,7 @@ private:
 
     const Parameters& parameters_;
     const TextConfig& config_;
+    std::optional<ops::YarnSchedule64> yarn_;
     DeviceContext& device_;
     WorkspaceArena* work_;
     ForwardState state_;
@@ -658,6 +660,6 @@ private:
 };
 
 // The QSA indexer geometry of the configuration.
-[[nodiscard]] ops::QsaIndexerGeometry qsa_geometry(const TextConfig& config);
+[[nodiscard]] ops::QsaIndexerGeometry qsa_geometry(const TextConfig& config, const ops::YarnSchedule64* yarn = nullptr);
 
 } // namespace ninfer::models::qwen4_exp::execution
