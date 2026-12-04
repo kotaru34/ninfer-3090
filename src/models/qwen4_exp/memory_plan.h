@@ -338,6 +338,13 @@ struct VramSizing {
 [[nodiscard]] std::uint32_t kv_growth_frames(std::uint64_t added, std::uint64_t spare, std::uint32_t frames,
                                              std::uint64_t frame_bytes, std::uint64_t chunk_bytes) noexcept;
 
+// On a failed late graph allocation, release whole expert chunks at a quiescent
+// boundary. Restore the requested reserve, or release at least one chunk even
+// if the free-memory counter says the reserve was already available.
+[[nodiscard]] std::uint32_t graph_oom_target_frames(std::uint64_t free_bytes, std::uint64_t reserve,
+                                                    std::uint64_t pool_bytes, std::uint32_t frames,
+                                                    std::uint64_t frame_bytes, std::uint64_t chunk_bytes) noexcept;
+
 // The runtime law of an elastic frame pool (design §19.3.7): from the latest snapshot, the pool's
 // size and the time, the frame count it should have. Pure and single-threaded; the Program guards
 // it. The reserve is spent only by NInfer's own allocations after sizing (graph executables): with
@@ -365,6 +372,8 @@ public:
     [[nodiscard]] std::uint32_t target(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const;
     [[nodiscard]] std::uint64_t headroom(DisplayState display) const;
     [[nodiscard]] std::uint64_t reserve_left(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const;
+    // A forced shrink must not inherit a previously elapsed growth delay.
+    void defer_growth() noexcept { grow_since_ = -1.0; }
     // A fixed allocation grew (positive) or shrank by `bytes` since sizing (the elastic KV pool, design
     // §19.3.11): it is not the reserve's use.
     void account_fixed(std::int64_t bytes) noexcept {

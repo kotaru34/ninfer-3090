@@ -468,6 +468,42 @@ void test_control_law_no_budget_zero_headroom() {
             "an exhausted empty pool reports pressure without underflowing");
 }
 
+void test_graph_oom_target() {
+    const std::uint64_t pool = 24 * kGiB;
+    const auto frames = frames_in(pool);
+    const auto mapped = [](std::uint32_t n) {
+        return (static_cast<std::uint64_t>(n) * kRecord + kChunk - 1) / kChunk * kChunk;
+    };
+    for (const std::uint64_t free : {std::uint64_t{0}, 6 * kMiB, 190 * kMiB, 256 * kMiB, 2 * kGiB}) {
+        const auto target = graph_oom_target_frames(free, 256 * kMiB, pool, frames, kRecord, kChunk);
+        require(target < frames, "graph OOM releases frames even with a seemingly sufficient free-memory reading");
+        require(pool - mapped(target) >= kChunk, "graph OOM gives back a whole chunk");
+        require(free + pool - mapped(target) >= 256 * kMiB, "graph OOM restores the reserve if possible");
+        const auto need = std::max(kChunk, free < 256 * kMiB ? 256 * kMiB - free : std::uint64_t{0});
+        require(pool - mapped(target) < need + kChunk, "graph OOM does not over-release the cache");
+    }
+    require(graph_oom_target_frames(0, 256 * kMiB, kChunk, frames_in(kChunk), kRecord, kChunk) == 0,
+            "graph OOM clamps to the available pool");
+    require(graph_oom_target_frames(0, 256 * kMiB, 0, 0, kRecord, kChunk) == 0,
+            "empty pool does not underflow");
+    require(graph_oom_target_frames(0, 256 * kMiB, pool, frames, 0, kChunk) == frames,
+            "invalid frame size is a no-op");
+    require(graph_oom_target_frames(0, 256 * kMiB, pool, frames, kRecord, 0) == frames,
+            "invalid chunk size is a no-op");
+
+    VramDemand demand;
+    demand.headroom = 0;
+    demand.graphs = 68;
+    demand.frame_bytes = kRecord;
+    demand.max_frames = 48 * 512 - 1;
+    VramControl control(demand, kChunk, 0, pool);
+    const auto free = card(2 * kGiB, DisplayState::Headless);
+    require(!control.decide(free, pool, frames, 0.0, true).grow, "growth delay begins");
+    require(control.decide(free, pool, frames, 31.0, true).grow, "growth delay elapsed");
+    control.defer_growth();
+    require(!control.decide(free, pool, frames, 32.0, true).grow, "forced shrink resets growth delay");
+}
+
 // The elastic KV pool's growth takes its memory from the frames before it maps (the order whose
 // absence overcommitted WDDM and crashed 128K requests): releasing kv_growth_frames frames through
 // the frame pool's chunk rule frees at least what the KV adds beyond the spare memory, from any
@@ -848,6 +884,7 @@ int main() {
         test_spill();
         test_control_law();
         test_control_law_no_budget_zero_headroom();
+        test_graph_oom_target();
         test_kv_growth();
         test_hot_embedding_ledgers();
         partial_plan_bytes();

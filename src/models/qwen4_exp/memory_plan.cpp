@@ -489,6 +489,18 @@ std::uint32_t kv_growth_frames(std::uint64_t added, std::uint64_t spare, std::ui
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(take, frames));
 }
 
+std::uint32_t graph_oom_target_frames(std::uint64_t free_bytes, std::uint64_t reserve,
+                                      std::uint64_t pool_bytes, std::uint32_t frames,
+                                      std::uint64_t frame_bytes, std::uint64_t chunk_bytes) noexcept {
+    if (frame_bytes == 0 || chunk_bytes == 0 || frames == 0) { return frames; }
+    const std::uint64_t shortage = reserve > free_bytes ? reserve - free_bytes : 0;
+    const std::uint64_t needed = std::max(chunk_bytes, shortage);
+    const std::uint64_t drop = needed / chunk_bytes + (needed % chunk_bytes != 0);
+    const std::uint64_t chunks = pool_bytes / chunk_bytes;
+    const std::uint64_t keep = drop < chunks ? (chunks - drop) * chunk_bytes : 0;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(frames, keep / frame_bytes));
+}
+
 VramControl::VramControl(const VramDemand& demand, std::uint64_t chunk_bytes, std::uint64_t usage,
                          std::uint64_t pool_bytes, double grow_delay_seconds)
     : demand_(demand), chunk_(chunk_bytes), usage_at_sizing_(usage), pool_at_sizing_(pool_bytes),
