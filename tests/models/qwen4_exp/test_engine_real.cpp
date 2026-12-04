@@ -15,6 +15,10 @@
 //
 //   ninfer_qwen4_exp_engine_real_test [TOKENS] [--generate N] [--max-context N] [--kv-cycle]
 //
+// Graph allocation fault injection: one failed request, a healthy engine, actual cache shrink,
+// and repeatable greedy output after recovery (requires an elastic expert pool).
+//   ninfer_qwen4_exp_engine_real_test --graph-oom-recovery [--mtp] [--ngram-flag-wait]
+//
 // Bench mode: one Engine, then each job in order (a prompt and greedy output tokens with model
 // stops disabled, so every request runs to N). Reports prefill and decode tok/s per job; the
 // Program logs each request's expert-cache hit rate.
@@ -143,6 +147,7 @@
 //
 // TOKENS is @FILE (ids separated by commas or whitespace) or a comma-separated id list.
 
+#include "core/decode_graph.h"
 #include "core/side_stream_delay.h"
 #include "core/vram_budget.h"
 #include "models/qwen4_exp/execution/expert_stream.h"
@@ -299,6 +304,66 @@ Run generate(Engine& engine, const std::vector<TokenId>& prompt, std::uint32_t t
     out.reused      = result.reused_prompt_tokens;
     out.wall    = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     return out;
+}
+
+int graph_oom_recovery(const std::string& artifact, const std::vector<std::string>& args) {
+    auto options = base_options(artifact, 8192);
+    options.max_concurrency = 2;
+    options.kv_capacity = KvCapacityPolicy::explicit_capacity(16384);
+    options.use_cuda_graph = true;
+    options.flash_next.vram_headroom_bytes = 0;
+    options.flash_next.save_expert_state = false;
+    bool mtp = false;
+    for (const auto& arg : args) {
+        if (arg == "--mtp") {
+            mtp = true;
+            options.speculative.backend = SpeculativeBackend::Mtp;
+            options.speculative.draft_tokens = 7;
+            options.flash_next.mtp_fixed_drafts = true;
+            options.flash_next.gdn_async_commit = true;
+        } else if (arg == "--ngram-flag-wait") {
+            options.flash_next.ngram_flag_wait = true;
+        } else {
+            throw std::invalid_argument("unknown graph OOM recovery option: " + arg);
+        }
+    }
+    auto prompt = parse_tokens("@" + std::string(NINFER_SOURCE_DIR) +
+                               "/tests/fixtures/qwen4_exp/ppl_tokens-chat.ids");
+    if (prompt.size() > 300) { prompt.resize(300); }
+    if (prompt.empty()) { throw std::runtime_error("empty recovery test prompt"); }
+    Engine engine(options);
+    using Program = models::qwen4_exp::Program;
+    const auto before = Program::process_graph_oom_released_bytes();
+    const auto recoveries = engine.runtime_stats().engine_recoveries;
+    const auto first = generate(engine, prompt, 1);
+    testing::fail_next_graph_instantiation();
+    bool injected = false;
+    try {
+        (void)generate(engine, prompt, 48);
+    } catch (const std::exception& error) {
+        injected = std::string(error.what()).find("CUDA graph instantiation ran out of VRAM") != std::string::npos;
+        if (!injected) { throw; }
+    }
+    if (!injected) { throw std::runtime_error("graph OOM injection did not fail the request"); }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (engine.runtime_stats().engine_recoveries <= recoveries &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (!engine.is_available() || engine.runtime_stats().engine_recoveries != recoveries + 1) {
+        throw std::runtime_error("worker did not recover exactly once");
+    }
+    const auto run = generate(engine, prompt, 48);
+    const auto released = Program::process_graph_oom_released_bytes() - before;
+    const auto again = generate(engine, prompt, 48);
+    if (released < 64ULL * 1024 * 1024 || first.ids.size() != 1 || run.ids.size() != 48 ||
+        run.ids.front() != first.ids.front() || again.ids != run.ids ||
+        (mtp && run.speculative.rounds == 0)) {
+        throw std::runtime_error("graph OOM recovery did not shrink the pool or preserve output");
+    }
+    std::printf("PASS: graph OOM recovery, released %llu MiB, repeated greedy ids match\\n",
+                static_cast<unsigned long long>(released >> 20));
+    return 0;
 }
 
 // Cancels its request once `after` tokens have been committed (0: never).
@@ -1515,6 +1580,9 @@ int main(int argc, char** argv) {
     try {
         const std::string artifact = artifact_env;
         std::vector<std::string> args(argv + 1, argv + argc);
+        if (!args.empty() && args.front() == "--graph-oom-recovery") {
+            return graph_oom_recovery(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
+        }
         if (!args.empty() && args.front() == "--bench") {
             return bench(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
         }

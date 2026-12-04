@@ -239,6 +239,7 @@ double seconds(std::uint64_t ns) { return static_cast<double>(ns) * 1e-9; }
 
 // --gdn-async-commit: folds run on fold streams in this process (Program::process_async_gdn_folds).
 std::atomic<std::uint64_t> g_async_gdn_folds{0};
+std::atomic<std::uint64_t> g_graph_oom_released_bytes{0};
 // --ngram-flag-wait: plain rounds and verifications run as one graph waiting for their rows
 // (Program::process_ngram_flag_rounds / process_ngram_flag_verifications).
 std::atomic<std::uint64_t> g_ngram_flag_rounds{0};
@@ -5918,12 +5919,14 @@ private:
                                                     residency_->frame_stride(), ExpertResidency::kChunkBytes);
         if (target < old_frames) {
             const auto resized = residency_->resize(target, device_.stream, *vram_);
-            frames_now_ = residency_->frames();
-            pool_now_ = residency_->pool_bytes();
             if (resized.frames > target) {
                 throw std::logic_error("graph OOM: expert cache did not release the requested frames");
             }
         }
+        frames_now_ = residency_->frames();
+        pool_now_ = residency_->pool_bytes();
+        const auto released = old_pool > pool_now_ ? old_pool - pool_now_ : 0;
+        g_graph_oom_released_bytes.fetch_add(released, std::memory_order_relaxed);
         control_->defer_growth();
         graph_oom_pending_ = false;
         graph_vram_dirty_ = true;
@@ -5931,7 +5934,7 @@ private:
                      "[qwen3.8-flash-next] graph OOM recovery: expert cache %u -> %u frames, "
                      "released %llu MiB; free VRAM %lld MiB\n",
                      old_frames, frames_now_,
-                     static_cast<unsigned long long>((old_pool - pool_now_) >> 20), graph_free_mib());
+                     static_cast<unsigned long long>(released >> 20), graph_free_mib());
     }
 
     // At a boundary (no round in flight; `idle`: no request active): resizes the expert cache to
@@ -6920,6 +6923,9 @@ bool CheckpointGeometry::holds_two_checkpoints(std::uint64_t bytes) const noexce
 const ProgramDevicePlan& Program::device_plan() const noexcept { return impl_->device_plan(); }
 const VramSizing& Program::vram_sizing() const noexcept { return impl_->vram_sizing(); }
 Program::ExpertCacheCounters Program::expert_cache_counters() const noexcept { return impl_->cache_counters(); }
+std::uint64_t Program::process_graph_oom_released_bytes() noexcept {
+    return detail::g_graph_oom_released_bytes.load(std::memory_order_relaxed);
+}
 std::uint64_t Program::process_async_gdn_folds() noexcept {
     return detail::g_async_gdn_folds.load(std::memory_order_relaxed);
 }
