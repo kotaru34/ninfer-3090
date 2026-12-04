@@ -202,6 +202,44 @@ void launch_generic(const Tensor& positions, int rotary_dim, float theta, Tensor
         token_stride(k));
 }
 
+struct YarnKernelTable {
+    double inv_frequency[32];
+    float attention_factor;
+};
+
+__global__ void flash_next_yarn_kernel(const std::int32_t* positions, int axes, int tokens,
+                                        __nv_bfloat16* q, int q_heads, std::int64_t q_stride,
+                                        __nv_bfloat16* k, int k_heads, std::int64_t k_stride,
+                                        YarnKernelTable table) {
+    const int token = blockIdx.x;
+    if (token >= tokens) return;
+    __shared__ float cosine[32], sine[32];
+    if (threadIdx.x < 32) {
+        const int pair = threadIdx.x;
+        const int axis = axes == 3 ? pair % 3 : 0;
+        const double phase = double(positions[std::int64_t(axis) * tokens + token]) * table.inv_frequency[pair];
+        constexpr double two_pi = 6.2831853071795864769;
+        const float reduced = float(phase - nearbyint(phase / two_pi) * two_pi);
+        float sn, cs;
+        sincosf(reduced, &sn, &cs);
+        cosine[pair] = cs * table.attention_factor;
+        sine[pair] = sn * table.attention_factor;
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    for (int h = warp; h < q_heads + k_heads; h += blockDim.x / 32) {
+        const bool query = h < q_heads;
+        auto* x = query ? q : k;
+        const auto offset = std::int64_t(token) * (query ? q_stride : k_stride) +
+                            std::int64_t(query ? h : h - q_heads) * 256 + lane;
+        const float a = __bfloat162float(x[offset]);
+        const float b = __bfloat162float(x[offset + 32]);
+        x[offset] = __float2bfloat16_rn(rope_first(a, b, cosine[lane], sine[lane]));
+        x[offset + 32] = __float2bfloat16_rn(rope_second(a, b, cosine[lane], sine[lane]));
+    }
+}
+
 } // namespace
 
 void rope_launch(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tensor& k,
@@ -217,6 +255,20 @@ void rope_single_launch(const Tensor& positions, int rotary_dim, float theta, Te
     if (!launch_fixed_single_dispatch(positions, rotary_dim, theta, x, execution)) {
         launch_generic(positions, rotary_dim, theta, &x, nullptr, execution.stream);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void rope_yarn_launch(const Tensor& positions, const YarnSchedule64& schedule, Tensor& q, Tensor* k,
+                      DeviceExecutionView execution) {
+    YarnKernelTable table{};
+    for (int i = 0; i < 32; ++i) table.inv_frequency[i] = schedule.inverse_frequency[i];
+    table.attention_factor = static_cast<float>(schedule.attention_factor);
+    const int heads = q.ne[1] + (k ? k->ne[1] : 0);
+    const int block = q.ne[2] <= 6 ? std::min(heads * 32, 1024) : 256;
+    flash_next_yarn_kernel<<<q.ne[2], block, 0, execution.stream>>>(
+        static_cast<const std::int32_t*>(positions.data), positions.ne[1], q.ne[2],
+        static_cast<__nv_bfloat16*>(q.data), q.ne[1], token_stride(&q),
+        k ? static_cast<__nv_bfloat16*>(k->data) : nullptr, k ? k->ne[1] : 0, token_stride(k), table);
     CUDA_CHECK(cudaGetLastError());
 }
 

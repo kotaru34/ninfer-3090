@@ -395,6 +395,7 @@ struct ProgramOptions {
     std::vector<std::shared_ptr<const LoraAdapter>> loras;
     int device                    = 0;
     std::uint32_t max_context     = 0;
+    double yarn_factor           = 1.0;
     std::uint32_t max_concurrency = 1;
     std::uint32_t prefill_chunk   = 1024;
     bool use_cuda_graph           = true;
@@ -753,6 +754,8 @@ public:
     // --gdn-async-commit: the GDN replay folds every Program in this process has run on its fold
     // stream (a test's proof that the option's route ran).
     [[nodiscard]] static std::uint64_t process_async_gdn_folds() noexcept;
+    // Bytes unmapped from the expert pool by graph OOM recovery, across this process.
+    [[nodiscard]] static std::uint64_t process_graph_oom_released_bytes() noexcept;
     // --ngram-flag-wait: the plain rounds, and the MTP verifications, every Program in this process
     // has run as one graph waiting for their n-gram rows (a test's proof that the option's route ran).
     [[nodiscard]] static std::uint64_t process_ngram_flag_rounds() noexcept;

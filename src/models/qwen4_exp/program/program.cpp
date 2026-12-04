@@ -243,6 +243,7 @@ double seconds(std::uint64_t ns) { return static_cast<double>(ns) * 1e-9; }
 
 // --gdn-async-commit: folds run on fold streams in this process (Program::process_async_gdn_folds).
 std::atomic<std::uint64_t> g_async_gdn_folds{0};
+std::atomic<std::uint64_t> g_graph_oom_released_bytes{0};
 // --ngram-flag-wait: plain rounds and verifications run as one graph waiting for their rows
 // (Program::process_ngram_flag_rounds / process_ngram_flag_verifications).
 std::atomic<std::uint64_t> g_ngram_flag_rounds{0};
@@ -685,10 +686,19 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
     if (o.max_context == 0 || o.prefill_chunk == 0) {
         throw std::invalid_argument(M + ": max_context and prefill_chunk must be nonzero");
     }
-    if (o.max_context > c.max_position_embeddings) {
+    if (o.yarn_factor != 1.0 && o.yarn_factor != 2.0) {
+        throw std::invalid_argument("Flash-Next YaRN: only factors 1 and 2 are supported");
+    }
+    if (o.yarn_factor > 1.0 &&
+        (model_label(c) != "Qwen3.8-Flash-Next" || c.max_position_embeddings != 262144 ||
+         c.rope.rotary_dim != 64 || c.attention.head_dim != 256)) {
+        throw std::invalid_argument("Tethys YaRN 2x requires Flash-Next with native 262144 and D256/R64");
+    }
+    if (o.max_context > std::uint64_t(c.max_position_embeddings) * static_cast<unsigned>(o.yarn_factor) ||
+        o.max_context > ops::kQsaMaximumVisibleKeys) {
         throw std::invalid_argument(M + ": max_context " + std::to_string(o.max_context) +
                                     " exceeds the model's " + std::to_string(c.max_position_embeddings) +
-                                    " positions");
+                                    " native positions (enable Tethys YaRN for extension)");
     }
     if (public_tokens == 0 || public_tokens > c.vocab_size) {
         throw std::invalid_argument(M + ": the tokenizer's domain exceeds the vocabulary");
@@ -1524,6 +1534,7 @@ public:
                                       .lora     = lora_table_.get(),
                                       .lora_workspace = lora_table_ ? DeviceSpan{lora_workspace_.p, lora_workspace_.bytes}
                                                                     : DeviceSpan{}};
+        out.yarn_factor = options_.yarn_factor;
         if (draft_head_ids_ != nullptr) {
             out.draft_head     = draft_head_weight_;
             out.draft_head_ids = draft_head_ids_;
@@ -1619,6 +1630,48 @@ public:
         return ngram_rows_in_graph(options_, eager_done, ngram_launch_blocking_);
     }
 
+    // Sample only on lazy graph creation (not replay). Unknown readings are
+    // logged as -1 rather than being mistaken for exhausted VRAM.
+    long long graph_free_mib() const noexcept {
+        try {
+            if (vram_) { return static_cast<long long>(vram_->query().device_free >> 20); }
+        } catch (...) {}
+        return -1;
+    }
+
+    void instantiate_graph(DecodeGraphDefinition& graph, DecodeGraphExecutable& exec,
+                           const std::function<void()>& body, const char* kind) {
+        graph.capture(device_.stream, body);
+        const auto nodes = graph.node_count();
+        const auto before = graph_free_mib();
+        const auto id = ++graph_allocations_;
+        const cudaError_t status = exec.try_instantiate(graph);
+        // Only the known non-sticky allocation failure may take the worker
+        // recovery path. Clear that specific last-error value, never another
+        // CUDA error. The worker independently probes whole-device health.
+        if (status == cudaErrorMemoryAllocation && cudaPeekAtLastError() == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+        }
+        const auto after = graph_free_mib();
+        graph_vram_dirty_ = true;
+        std::fprintf(stderr,
+                     "[qwen3.8-flash-next] graph instantiate id=%llu kind=%s lane=%u nodes=%lld "
+                     "free_before=%lld MiB free_after=%lld MiB frames=%u result=%s\n",
+                     static_cast<unsigned long long>(id), kind, cur_,
+                     nodes ? static_cast<long long>(*nodes) : -1LL, before, after, frames_now_,
+                     cudaGetErrorName(status));
+        if (status == cudaErrorMemoryAllocation) {
+            // The graph was not launched. Do not retry its body or resize
+            // expert frames in a partially submitted round: other graphs,
+            // host flags, GDN folds and vision leases may still be active.
+            graph_oom_pending_ = true;
+            graph.reset();
+            throw std::runtime_error("Qwen3.8-Flash-Next: CUDA graph instantiation ran out of VRAM");
+        }
+        CUDA_CHECK(status);
+        exec.upload(device_.stream);
+    }
+
     // --ngram-flag-wait: one launch of a round graph that waits for its n-gram rows (the caller ran
     // its parts eagerly first, so the capture runs no kernel's one-time setup): captured on its first
     // use, then replayed, counted in `launched`. The error word is cleared first: a word an earlier
@@ -1626,9 +1679,7 @@ public:
     void launch_round(DecodeGraphDefinition& graph, DecodeGraphExecutable& exec, const std::function<void()>& body,
                       std::atomic<std::uint64_t>& launched) {
         if (!exec.ready()) {
-            graph.capture(device_.stream, body);
-            exec.instantiate(graph);
-            exec.upload(device_.stream);
+            instantiate_graph(graph, exec, body, "flag-round");
         }
         (void)take_ngram_flag_error();
         exec.launch(device_.stream);
@@ -1988,6 +2039,7 @@ public:
             pending_ != 0) {
             throw std::logic_error("Qwen3.8-Flash-Next: binding on a busy lane");
         }
+        recover_graph_memory();
         select_lane(lane_id.value);
         const auto& base = base_of(plan);
         // The source is checked again: the quote may be older than a release since.
@@ -3591,6 +3643,13 @@ private:
                                       std::uint64_t(options_.vision)}) {
             tag = (tag ^ v) * 1099511628211ULL;
         }
+        if (options_.yarn_factor > 1.0) {
+            for (const std::uint64_t v : {std::uint64_t{0x5941524e00000001ULL},
+                                          std::uint64_t(c_.max_position_embeddings),
+                                          std::uint64_t(options_.yarn_factor)}) {
+                tag = (tag ^ v) * 1099511628211ULL;
+            }
+        }
         identity_tag_ = static_cast<std::uint32_t>(tag ^ (tag >> 32));
         derive_variant_tags();
         // What a checkpoint image must match (checkpoint_image.h).
@@ -4895,9 +4954,7 @@ private:
             return;
         }
         if (!exec.ready()) {
-            graph.capture(device_.stream, body);
-            exec.instantiate(graph);
-            exec.upload(device_.stream);
+            instantiate_graph(graph, exec, body, "replay");
         }
         exec.launch(device_.stream);
     }
@@ -6047,6 +6104,60 @@ private:
         diagnostic(text);
     }
 
+    // A failed graph allocation is handed to the Engine's existing recovery:
+    // drain the device, fail affected requests, retire every lane and verify
+    // physical usage. At the next binding, after that cleanup, release some
+    // cache before admitting new work. Never resize while a frame lease or a
+    // partially submitted round may still refer to the pool.
+    void recover_graph_memory() {
+        if (!graph_oom_pending_) { return; }
+        if (!residency_ || !control_ || !monitor_ || !residency_->elastic() || residency_->partial()) {
+            graph_oom_pending_ = false;
+            diagnostic("graph OOM: elastic expert-cache recovery unavailable");
+            return;
+        }
+        for (const auto& lane : lanes_) {
+            if (lane.phase != Phase::Free) {
+                throw std::logic_error("graph OOM: recovery requires all lanes to be free");
+            }
+        }
+        if (any_lease() || pending_ != 0 || tx_ != Tx::None || deferred_) {
+            throw std::logic_error("graph OOM: recovery requires a quiescent program");
+        }
+        // The worker has already verified device health; ensure any cleanup
+        // work (including lease return) has completed as well.
+        settle_gdn_fold();
+        const auto status = device_.synchronize_status();
+        if (status != cudaSuccess) {
+            throw std::runtime_error("graph OOM: device did not drain before recovery");
+        }
+        residency_->drain(device_.stream);
+        const auto before = monitor_->refresh();
+        const auto old_frames = residency_->frames();
+        const auto old_pool = residency_->pool_bytes();
+        const auto reserve = control_->headroom(before.display) + control_->reserve_left(before, old_pool);
+        const auto target = graph_oom_target_frames(before.device_free, reserve, old_pool, old_frames,
+                                                    residency_->frame_stride(), ExpertResidency::kChunkBytes);
+        if (target < old_frames) {
+            const auto resized = residency_->resize(target, device_.stream, *vram_);
+            if (resized.frames > target) {
+                throw std::logic_error("graph OOM: expert cache did not release the requested frames");
+            }
+        }
+        frames_now_ = residency_->frames();
+        pool_now_ = residency_->pool_bytes();
+        const auto released = old_pool > pool_now_ ? old_pool - pool_now_ : 0;
+        g_graph_oom_released_bytes.fetch_add(released, std::memory_order_relaxed);
+        control_->defer_growth();
+        graph_oom_pending_ = false;
+        graph_vram_dirty_ = true;
+        std::fprintf(stderr,
+                     "[qwen3.8-flash-next] graph OOM recovery: expert cache %u -> %u frames, "
+                     "released %llu MiB; free VRAM %lld MiB\n",
+                     old_frames, frames_now_,
+                     static_cast<unsigned long long>(released >> 20), graph_free_mib());
+    }
+
     // At a boundary (no round in flight; `idle`: no request active): resizes the expert cache to
     // the VRAM control law's decision.
     void apply_vram_target(bool idle) {
@@ -6056,7 +6167,11 @@ private:
         // stays lent across the prompt's prefill calls (resize would move or free its frames).
         if (!control_ || !monitor_ || any_lease()) { return; }
         const double now = std::chrono::duration<double>(Clock::now() - vram_epoch_).count();
-        const auto d     = control_->decide(monitor_->latest(), pool_now_, frames_now_, now, idle);
+        // Lazy graph creation can spend the reserve faster than the periodic
+        // monitor samples it. Refresh at this safe boundary only when needed.
+        const auto snapshot = graph_vram_dirty_ ? monitor_->refresh() : monitor_->latest();
+        graph_vram_dirty_ = false;
+        const auto d     = control_->decide(snapshot, pool_now_, frames_now_, now, idle);
         if (d.frames == frames_now_) { return; }
         const std::uint32_t before = frames_now_;
         const auto resized         = residency_->resize(d.frames, device_.stream, *vram_);
@@ -6512,6 +6627,9 @@ private:
     Clock::time_point vram_epoch_{};
     std::uint32_t frames_now_ = 0, startup_frames_ = 0;
     std::uint64_t pool_now_ = 0;
+    std::uint64_t graph_allocations_ = 0;
+    bool graph_vram_dirty_ = false;
+    bool graph_oom_pending_ = false;
     double link_            = kReferenceLinkBytesPerSecond;
     std::int32_t wide_call_ = 0; // wide_call(): set by measure_link
 
@@ -7057,6 +7175,9 @@ bool CheckpointGeometry::holds_two_checkpoints(std::uint64_t bytes) const noexce
 const ProgramDevicePlan& Program::device_plan() const noexcept { return impl_->device_plan(); }
 const VramSizing& Program::vram_sizing() const noexcept { return impl_->vram_sizing(); }
 Program::ExpertCacheCounters Program::expert_cache_counters() const noexcept { return impl_->cache_counters(); }
+std::uint64_t Program::process_graph_oom_released_bytes() noexcept {
+    return detail::g_graph_oom_released_bytes.load(std::memory_order_relaxed);
+}
 std::uint64_t Program::process_async_gdn_folds() noexcept {
     return detail::g_async_gdn_folds.load(std::memory_order_relaxed);
 }
