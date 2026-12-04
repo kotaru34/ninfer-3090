@@ -309,7 +309,6 @@ Run generate(Engine& engine, const std::vector<TokenId>& prompt, std::uint32_t t
 int graph_oom_recovery(const std::string& artifact, const std::vector<std::string>& args) {
     auto options = base_options(artifact, 8192);
     options.max_concurrency = 2;
-    options.kv_capacity = KvCapacityPolicy::explicit_capacity(16384);
     options.use_cuda_graph = true;
     options.flash_next.vram_headroom_bytes = 0;
     options.flash_next.save_expert_state = false;
