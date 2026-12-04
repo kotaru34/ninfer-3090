@@ -3,12 +3,15 @@
 #include "core/device.h"
 #include "core/nvtx.h"
 
+#include <atomic>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 
 namespace ninfer {
 namespace {
+
+std::atomic<bool> g_fail_next_instantiation{false};
 
 void log_cuda_error(const char* op, cudaError_t err) noexcept {
     if (err != cudaSuccess) {
@@ -80,6 +83,13 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
     graph_ = graph;
 }
 
+std::optional<std::size_t> DecodeGraphDefinition::node_count() const noexcept {
+    if (!ready()) { return std::nullopt; }
+    std::size_t count = 0;
+    if (cudaGraphGetNodes(graph_, nullptr, &count) != cudaSuccess) { return std::nullopt; }
+    return count;
+}
+
 bool DecodeGraphDefinition::ready() const noexcept { return graph_ != nullptr; }
 
 void DecodeGraphDefinition::reset() noexcept { destroy_graph(graph_); }
@@ -101,6 +111,10 @@ DecodeGraphExecutable& DecodeGraphExecutable::operator=(DecodeGraphExecutable&& 
 }
 
 void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition) {
+    CUDA_CHECK(try_instantiate(definition));
+}
+
+cudaError_t DecodeGraphExecutable::try_instantiate(const DecodeGraphDefinition& definition) {
     nvtx::ScopedRange instantiate_range(nvtx::Name::CudaGraphInstantiate, nvtx::Category::Graph);
     if (!definition.ready()) {
         throw std::logic_error("cannot instantiate an empty CUDA Graph definition");
@@ -108,12 +122,15 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
     reset();
 
     cudaGraphExec_t exec  = nullptr;
-    const cudaError_t err = cudaGraphInstantiate(&exec, definition.graph_, 0);
+    const cudaError_t err = g_fail_next_instantiation.exchange(false, std::memory_order_relaxed)
+                                ? cudaErrorMemoryAllocation
+                                : cudaGraphInstantiate(&exec, definition.graph_, 0);
     if (err != cudaSuccess) {
         destroy_graph_exec(exec);
-        CUDA_CHECK(err);
+        return err;
     }
     exec_ = exec;
+    return cudaSuccess;
 }
 
 void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
@@ -147,5 +164,9 @@ void DecodeGraphExecutable::launch(cudaStream_t stream) {
 bool DecodeGraphExecutable::ready() const noexcept { return exec_ != nullptr; }
 
 void DecodeGraphExecutable::reset() noexcept { destroy_graph_exec(exec_); }
+
+namespace testing {
+void fail_next_graph_instantiation() noexcept { g_fail_next_instantiation.store(true, std::memory_order_relaxed); }
+} // namespace testing
 
 } // namespace ninfer
