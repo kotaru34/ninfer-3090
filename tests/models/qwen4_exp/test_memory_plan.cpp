@@ -426,6 +426,84 @@ void test_control_law() {
     require(control.decide(trimmed, pool, frames, 200.0, false).shrink, "an exceeded budget shrinks the pool");
 }
 
+// Linux/CUDA-only snapshots have no OS budget. A zero external headroom must
+// not disable pressure recovery for NInfer's own late allocations.
+void test_control_law_no_budget_zero_headroom() {
+    VramDemand d;
+    d.headroom    = 0;
+    d.graphs      = 68;
+    d.frame_bytes = kRecord;
+    d.max_frames  = 48 * 512 - 1;
+    const std::uint64_t pool = 24 * kGiB;
+    const std::uint32_t frames = frames_in(pool);
+    const auto reading = [](std::uint64_t free) { return card(free, DisplayState::Headless); };
+    VramControl control(d, kChunk, 0, pool);
+    require(control.headroom(DisplayState::Headless) == 0, "external headroom stays zero");
+    require(control.reserve_left(reading(256 * kMiB), pool) == 256 * kMiB,
+            "the existing internal reserve is independent of headroom");
+
+    for (const std::uint64_t free : {256 * kMiB, 190 * kMiB, kChunk}) {
+        const auto stable = control.decide(reading(free), pool, frames, 0.0, false);
+        require(!stable.pressure && !stable.shrink && !stable.grow,
+                "do not shrink simply because lazy graphs have spent part of the reserve");
+    }
+    const auto low = control.decide(reading(6 * kMiB), pool, frames, 1.0, false);
+    require(low.pressure && low.shrink && low.frames < frames,
+            "no OS budget: graph allocations at 6 MiB free must trigger shrink even with headroom=0");
+    const auto smaller_pool = (static_cast<std::uint64_t>(low.frames) * kRecord + kChunk - 1) / kChunk * kChunk;
+    require(smaller_pool < pool, "the shrink releases whole chunks");
+    const auto after = reading(6 * kMiB + pool - smaller_pool);
+    require(after.device_free >= control.reserve_left(after, smaller_pool),
+            "the shrink restores the internal reserve");
+    const auto settled = control.decide(after, smaller_pool, low.frames, 2.0, false);
+    require(!settled.pressure && !settled.shrink && !settled.grow,
+            "the restored pool does not immediately shrink or regrow");
+
+    VramControl exhausted(d, kChunk, 0, pool);
+    const auto zero = exhausted.decide(reading(0), pool, frames, 0.0, false);
+    require(zero.pressure && zero.shrink, "zero free memory is pressure with zero headroom");
+    VramControl empty(d, kChunk, 0, 0);
+    const auto no_frames = empty.decide(reading(0), 0, 0, 0.0, false);
+    require(no_frames.pressure && !no_frames.shrink && !no_frames.grow && no_frames.frames == 0,
+            "an exhausted empty pool reports pressure without underflowing");
+}
+
+void test_graph_oom_target() {
+    const std::uint64_t pool = 24 * kGiB;
+    const auto frames = frames_in(pool);
+    const auto mapped = [](std::uint32_t n) {
+        return (static_cast<std::uint64_t>(n) * kRecord + kChunk - 1) / kChunk * kChunk;
+    };
+    for (const std::uint64_t free : {std::uint64_t{0}, 6 * kMiB, 190 * kMiB, 256 * kMiB, 2 * kGiB}) {
+        const auto target = graph_oom_target_frames(free, 256 * kMiB, pool, frames, kRecord, kChunk);
+        require(target < frames, "graph OOM releases frames even with a seemingly sufficient free-memory reading");
+        require(pool - mapped(target) >= kChunk, "graph OOM gives back a whole chunk");
+        require(free + pool - mapped(target) >= 256 * kMiB, "graph OOM restores the reserve if possible");
+        const auto need = std::max(kChunk, free < 256 * kMiB ? 256 * kMiB - free : std::uint64_t{0});
+        require(pool - mapped(target) < need + kChunk, "graph OOM does not over-release the cache");
+    }
+    require(graph_oom_target_frames(0, 256 * kMiB, kChunk, frames_in(kChunk), kRecord, kChunk) == 0,
+            "graph OOM clamps to the available pool");
+    require(graph_oom_target_frames(0, 256 * kMiB, 0, 0, kRecord, kChunk) == 0,
+            "empty pool does not underflow");
+    require(graph_oom_target_frames(0, 256 * kMiB, pool, frames, 0, kChunk) == frames,
+            "invalid frame size is a no-op");
+    require(graph_oom_target_frames(0, 256 * kMiB, pool, frames, kRecord, 0) == frames,
+            "invalid chunk size is a no-op");
+
+    VramDemand demand;
+    demand.headroom = 0;
+    demand.graphs = 68;
+    demand.frame_bytes = kRecord;
+    demand.max_frames = 48 * 512 - 1;
+    VramControl control(demand, kChunk, 0, pool);
+    const auto free = card(2 * kGiB, DisplayState::Headless);
+    require(!control.decide(free, pool, frames, 0.0, true).grow, "growth delay begins");
+    require(control.decide(free, pool, frames, 31.0, true).grow, "growth delay elapsed");
+    control.defer_growth();
+    require(!control.decide(free, pool, frames, 32.0, true).grow, "forced shrink resets growth delay");
+}
+
 // The elastic KV pool's growth takes its memory from the frames before it maps (the order whose
 // absence overcommitted WDDM and crashed 128K requests): releasing kv_growth_frames frames through
 // the frame pool's chunk rule frees at least what the KV adds beyond the spare memory, from any
@@ -805,6 +883,8 @@ int main() {
         test_sizing();
         test_spill();
         test_control_law();
+        test_control_law_no_budget_zero_headroom();
+        test_graph_oom_target();
         test_kv_growth();
         test_hot_embedding_ledgers();
         partial_plan_bytes();

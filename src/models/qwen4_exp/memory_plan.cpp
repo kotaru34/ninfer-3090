@@ -489,6 +489,18 @@ std::uint32_t kv_growth_frames(std::uint64_t added, std::uint64_t spare, std::ui
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(take, frames));
 }
 
+std::uint32_t graph_oom_target_frames(std::uint64_t free_bytes, std::uint64_t reserve,
+                                      std::uint64_t pool_bytes, std::uint32_t frames,
+                                      std::uint64_t frame_bytes, std::uint64_t chunk_bytes) noexcept {
+    if (frame_bytes == 0 || chunk_bytes == 0 || frames == 0) { return frames; }
+    const std::uint64_t shortage = reserve > free_bytes ? reserve - free_bytes : 0;
+    const std::uint64_t needed = std::max(chunk_bytes, shortage);
+    const std::uint64_t drop = needed / chunk_bytes + (needed % chunk_bytes != 0);
+    const std::uint64_t chunks = pool_bytes / chunk_bytes;
+    const std::uint64_t keep = drop < chunks ? (chunks - drop) * chunk_bytes : 0;
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(frames, keep / frame_bytes));
+}
+
 VramControl::VramControl(const VramDemand& demand, std::uint64_t chunk_bytes, std::uint64_t usage,
                          std::uint64_t pool_bytes, double grow_delay_seconds)
     : demand_(demand), chunk_(chunk_bytes), usage_at_sizing_(usage), pool_at_sizing_(pool_bytes),
@@ -535,7 +547,14 @@ VramControl::Decision VramControl::decide(const VramSnapshot& snapshot, std::uin
     Decision out;
     out.frames = frames;
     const std::uint64_t headroom_bytes = headroom(snapshot.display);
-    out.pressure = snapshot.device_free < headroom_bytes / 2 ||
+    // Without an OS budget we cannot track graph allocations spending the reserve.
+    // Keep an internal low-water trigger (one pool chunk, bounded by the reserve)
+    // independent of external headroom. The existing shrink target restores the
+    // reserve; normal growth still uses the original sizing law.
+    const std::uint64_t internal_low_water =
+        snapshot.has_budget ? 0 : std::min(chunk_, reserve_left(snapshot, pool_bytes));
+    const std::uint64_t pressure_threshold = std::max(headroom_bytes / 2, internal_low_water);
+    out.pressure = snapshot.device_free < pressure_threshold ||
                    (snapshot.has_budget && snapshot.local_usage > snapshot.local_budget);
     const std::int64_t bytes = frame_bytes(snapshot, pool_bytes);
     if (out.pressure) {

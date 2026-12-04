@@ -93,7 +93,19 @@ int main() {
 
         int failures = 0;
         ninfer::DecodeGraphExecutable executable;
-        executable.instantiate(first);
+        if (first.node_count() != std::optional<std::size_t>{1}) {
+            std::cerr << "unexpected graph node count\n";
+            ++failures;
+        }
+        ninfer::testing::fail_next_graph_instantiation();
+        if (executable.try_instantiate(first) != cudaErrorMemoryAllocation || executable.ready() || !first.ready()) {
+            std::cerr << "failed graph instantiation did not preserve the definition and clear the executable\n";
+            ++failures;
+        }
+        if (executable.try_instantiate(first) != cudaSuccess || !executable.ready()) {
+            std::cerr << "graph instantiation retry failed\n";
+            return 1;
+        }
         executable.upload(device.stream);
         device.synchronize();
         failures += expect_value(storage.base(), 0x33333333U, "initial graph upload");
