@@ -330,6 +330,19 @@ int graph_oom_recovery(const std::string& artifact, const std::vector<std::strin
                                "/tests/fixtures/qwen4_exp/ppl_tokens-chat.ids");
     if (prompt.size() > 300) { prompt.resize(300); }
     if (prompt.empty()) { throw std::runtime_error("empty recovery test prompt"); }
+    // A separate plain, eager Engine is an independent pre-fault reference.
+    // Destroy it before loading the test Engine: only one model may occupy VRAM.
+    std::vector<TokenId> expected;
+    {
+        auto reference_options = base_options(artifact, options.max_context);
+        reference_options.max_concurrency = options.max_concurrency;
+        reference_options.use_cuda_graph = false;
+        reference_options.flash_next.vram_headroom_bytes = 0;
+        reference_options.flash_next.save_expert_state = false;
+        Engine reference(reference_options);
+        expected = generate(reference, prompt, 48).ids;
+    }
+    if (expected.size() != 48) { throw std::runtime_error("short graph OOM reference output"); }
     Engine engine(options);
     using Program = models::qwen4_exp::Program;
     const auto before = Program::process_graph_oom_released_bytes();
@@ -352,15 +365,21 @@ int graph_oom_recovery(const std::string& artifact, const std::vector<std::strin
     if (!engine.is_available() || engine.runtime_stats().engine_recoveries != recoveries + 1) {
         throw std::runtime_error("worker did not recover exactly once");
     }
+    const auto flag_before = Program::process_ngram_flag_rounds() + Program::process_ngram_flag_verifications();
+    const auto fold_before = Program::process_async_gdn_folds();
     const auto run = generate(engine, prompt, 48);
     const auto released = Program::process_graph_oom_released_bytes() - before;
     const auto again = generate(engine, prompt, 48);
-    if (released < 64ULL * 1024 * 1024 || first.ids.size() != 1 || run.ids.size() != 48 ||
-        run.ids.front() != first.ids.front() || again.ids != run.ids ||
-        (mtp && run.speculative.rounds == 0)) {
+    const bool flag_used = Program::process_ngram_flag_rounds() + Program::process_ngram_flag_verifications() > flag_before;
+    const bool fold_used = Program::process_async_gdn_folds() > fold_before;
+    if (released < 64ULL * 1024 * 1024 || first.ids.size() != 1 || first.ids.front() != expected.front() ||
+        run.ids != expected || again.ids != expected ||
+        engine.runtime_stats().engine_recoveries != recoveries + 1 ||
+        (mtp && (run.speculative.rounds == 0 || !fold_used)) ||
+        (options.flash_next.ngram_flag_wait && !flag_used)) {
         throw std::runtime_error("graph OOM recovery did not shrink the pool or preserve output");
     }
-    std::printf("PASS: graph OOM recovery, released %llu MiB, repeated greedy ids match\\n",
+    std::printf("PASS: graph OOM recovery, released %llu MiB, both outputs match pre-fault eager reference\n",
                 static_cast<unsigned long long>(released >> 20));
     return 0;
 }
