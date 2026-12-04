@@ -756,6 +756,9 @@ public:
     [[nodiscard]] static std::uint64_t process_async_gdn_folds() noexcept;
     // Bytes unmapped from the expert pool by graph OOM recovery, across this process.
     [[nodiscard]] static std::uint64_t process_graph_oom_released_bytes() noexcept;
+    // Test-only one-shot injection at a flag-round graph, not an earlier replay graph.
+    static void fail_next_flag_round_graph_instantiation_for_test() noexcept;
+    [[nodiscard]] static std::uint64_t process_flag_round_graph_ooms() noexcept;
     // --ngram-flag-wait: the plain rounds, and the MTP verifications, every Program in this process
     // has run as one graph waiting for their n-gram rows (a test's proof that the option's route ran).
     [[nodiscard]] static std::uint64_t process_ngram_flag_rounds() noexcept;

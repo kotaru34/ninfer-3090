@@ -18,6 +18,8 @@
 // Graph allocation fault injection: one failed request, a healthy engine, actual cache shrink,
 // and repeatable greedy output after recovery (requires an elastic expert pool).
 //   ninfer_qwen4_exp_engine_real_test --graph-oom-recovery [--mtp] [--ngram-flag-wait]
+// With flag wait, the injected failure targets a flag-round graph specifically.
+// NINFER_TEST_QWEN4EXP_RECOVERY_PROMPT optionally names a staged token fixture file.
 //
 // Bench mode: one Engine, then each job in order (a prompt and greedy output tokens with model
 // stops disabled, so every request runs to N). Reports prefill and decode tok/s per job; the
@@ -326,8 +328,11 @@ int graph_oom_recovery(const std::string& artifact, const std::vector<std::strin
             throw std::invalid_argument("unknown graph OOM recovery option: " + arg);
         }
     }
-    auto prompt = parse_tokens("@" + std::string(NINFER_SOURCE_DIR) +
-                               "/tests/fixtures/qwen4_exp/ppl_tokens-chat.ids");
+    const char* staged_prompt = std::getenv("NINFER_TEST_QWEN4EXP_RECOVERY_PROMPT");
+    const std::string prompt_path = staged_prompt && *staged_prompt
+                                        ? std::string(staged_prompt)
+                                        : std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/qwen4_exp/ppl_tokens-chat.ids";
+    auto prompt = parse_tokens("@" + prompt_path);
     if (prompt.size() > 300) { prompt.resize(300); }
     if (prompt.empty()) { throw std::runtime_error("empty recovery test prompt"); }
     // A separate plain, eager Engine is an independent pre-fault reference.
@@ -348,7 +353,12 @@ int graph_oom_recovery(const std::string& artifact, const std::vector<std::strin
     const auto before = Program::process_graph_oom_released_bytes();
     const auto recoveries = engine.runtime_stats().engine_recoveries;
     const auto first = generate(engine, prompt, 1);
-    testing::fail_next_graph_instantiation();
+    const auto flag_ooms = Program::process_flag_round_graph_ooms();
+    if (options.flash_next.ngram_flag_wait) {
+        Program::fail_next_flag_round_graph_instantiation_for_test();
+    } else {
+        testing::fail_next_graph_instantiation();
+    }
     bool injected = false;
     try {
         (void)generate(engine, prompt, 48);
@@ -357,6 +367,9 @@ int graph_oom_recovery(const std::string& artifact, const std::vector<std::strin
         if (!injected) { throw; }
     }
     if (!injected) { throw std::runtime_error("graph OOM injection did not fail the request"); }
+    if (options.flash_next.ngram_flag_wait && Program::process_flag_round_graph_ooms() != flag_ooms + 1) {
+        throw std::runtime_error("graph OOM was not injected at the flag-round graph");
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (engine.runtime_stats().engine_recoveries <= recoveries &&
            std::chrono::steady_clock::now() < deadline) {

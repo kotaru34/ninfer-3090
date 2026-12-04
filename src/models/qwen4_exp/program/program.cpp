@@ -244,6 +244,9 @@ double seconds(std::uint64_t ns) { return static_cast<double>(ns) * 1e-9; }
 // --gdn-async-commit: folds run on fold streams in this process (Program::process_async_gdn_folds).
 std::atomic<std::uint64_t> g_async_gdn_folds{0};
 std::atomic<std::uint64_t> g_graph_oom_released_bytes{0};
+// Targeted, one-shot injection for the flag-round recovery regression.
+std::atomic<bool> g_fail_next_flag_round_graph{false};
+std::atomic<std::uint64_t> g_flag_round_graph_ooms{0};
 // --ngram-flag-wait: plain rounds and verifications run as one graph waiting for their rows
 // (Program::process_ngram_flag_rounds / process_ngram_flag_verifications).
 std::atomic<std::uint64_t> g_ngram_flag_rounds{0};
@@ -1645,6 +1648,10 @@ public:
         const auto nodes = graph.node_count();
         const auto before = graph_free_mib();
         const auto id = ++graph_allocations_;
+        const bool flag_round = std::string_view(kind) == "flag-round";
+        if (flag_round && g_fail_next_flag_round_graph.exchange(false, std::memory_order_relaxed)) {
+            ninfer::testing::fail_next_graph_instantiation();
+        }
         const cudaError_t status = exec.try_instantiate(graph);
         // Only the known non-sticky allocation failure may take the worker
         // recovery path. Clear that specific last-error value, never another
@@ -1664,6 +1671,7 @@ public:
             // The graph was not launched. Do not retry its body or resize
             // expert frames in a partially submitted round: other graphs,
             // host flags, GDN folds and vision leases may still be active.
+            if (flag_round) { g_flag_round_graph_ooms.fetch_add(1, std::memory_order_relaxed); }
             graph_oom_pending_ = true;
             graph.reset();
             throw std::runtime_error("Qwen3.8-Flash-Next: CUDA graph instantiation ran out of VRAM");
@@ -7177,6 +7185,12 @@ const VramSizing& Program::vram_sizing() const noexcept { return impl_->vram_siz
 Program::ExpertCacheCounters Program::expert_cache_counters() const noexcept { return impl_->cache_counters(); }
 std::uint64_t Program::process_graph_oom_released_bytes() noexcept {
     return detail::g_graph_oom_released_bytes.load(std::memory_order_relaxed);
+}
+void Program::fail_next_flag_round_graph_instantiation_for_test() noexcept {
+    detail::g_fail_next_flag_round_graph.store(true, std::memory_order_relaxed);
+}
+std::uint64_t Program::process_flag_round_graph_ooms() noexcept {
+    return detail::g_flag_round_graph_ooms.load(std::memory_order_relaxed);
 }
 std::uint64_t Program::process_async_gdn_folds() noexcept {
     return detail::g_async_gdn_folds.load(std::memory_order_relaxed);
