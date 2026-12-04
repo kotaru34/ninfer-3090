@@ -352,10 +352,11 @@ public:
         std::uint32_t frames = 0; // the frame count to resize to (the current one: no change)
         bool shrink          = false;
         bool grow            = false;
-        bool pressure        = false; // free memory below half the headroom, or the budget exceeded
+        bool pressure        = false; // free memory below the pressure threshold, or the budget exceeded
     };
-    // Shrinks at once when free memory falls below half the headroom or this process is over its
-    // OS budget, to one chunk below the sizing function's target; grows toward the target once it
+    // Shrinks at once below half the headroom (or the internal one-chunk low-water mark on
+    // devices without an OS budget), or when over the OS budget. Shrinks to one chunk below
+    // the sizing function's target; grows toward the target once it
     // has stayed two chunks above the pool for the grow delay, by at most four chunks a boundary
     // while rounds run and all at once when `idle`.
     [[nodiscard]] Decision decide(const VramSnapshot& snapshot, std::uint64_t pool_bytes, std::uint32_t frames,
