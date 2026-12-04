@@ -535,7 +535,14 @@ VramControl::Decision VramControl::decide(const VramSnapshot& snapshot, std::uin
     Decision out;
     out.frames = frames;
     const std::uint64_t headroom_bytes = headroom(snapshot.display);
-    out.pressure = snapshot.device_free < headroom_bytes / 2 ||
+    // Without an OS budget we cannot track graph allocations spending the reserve.
+    // Keep an internal low-water trigger (one pool chunk, bounded by the reserve)
+    // independent of external headroom. The existing shrink target restores the
+    // reserve; normal growth still uses the original sizing law.
+    const std::uint64_t internal_low_water =
+        snapshot.has_budget ? 0 : std::min(chunk_, reserve_left(snapshot, pool_bytes));
+    const std::uint64_t pressure_threshold = std::max(headroom_bytes / 2, internal_low_water);
+    out.pressure = snapshot.device_free < pressure_threshold ||
                    (snapshot.has_budget && snapshot.local_usage > snapshot.local_budget);
     const std::int64_t bytes = frame_bytes(snapshot, pool_bytes);
     if (out.pressure) {
