@@ -371,6 +371,13 @@ struct VramSizing {
 [[nodiscard]] std::uint32_t kv_growth_frames(std::uint64_t added, std::uint64_t spare, std::uint32_t frames,
                                              std::uint64_t frame_bytes, std::uint64_t chunk_bytes) noexcept;
 
+// On a failed late graph allocation, release whole expert chunks at a quiescent
+// boundary. Restore the requested reserve, or release at least one chunk even
+// if the free-memory counter says the reserve was already available.
+[[nodiscard]] std::uint32_t graph_oom_target_frames(std::uint64_t free_bytes, std::uint64_t reserve,
+                                                    std::uint64_t pool_bytes, std::uint32_t frames,
+                                                    std::uint64_t frame_bytes, std::uint64_t chunk_bytes) noexcept;
+
 // The runtime law of an elastic frame pool (design §19.3.7): from the latest snapshot, the pool's
 // size and the time, the frame count it should have. Pure and single-threaded; the Program guards
 // it. The reserve is spent only by NInfer's own allocations after sizing (graph executables): with
@@ -385,10 +392,11 @@ public:
         std::uint32_t frames = 0; // the frame count to resize to (the current one: no change)
         bool shrink          = false;
         bool grow            = false;
-        bool pressure        = false; // free memory below half the headroom, or the budget exceeded
+        bool pressure        = false; // free memory below the pressure threshold, or the budget exceeded
     };
-    // Shrinks at once when free memory falls below half the headroom or this process is over its
-    // OS budget, to one chunk below the sizing function's target; grows toward the target once it
+    // Shrinks at once below half the headroom (or the internal one-chunk low-water mark on
+    // devices without an OS budget), or when over the OS budget. Shrinks to one chunk below
+    // the sizing function's target; grows toward the target once it
     // has stayed two chunks above the pool for the grow delay, by at most four chunks a boundary
     // while rounds run and all at once when `idle`.
     [[nodiscard]] Decision decide(const VramSnapshot& snapshot, std::uint64_t pool_bytes, std::uint32_t frames,
@@ -397,6 +405,8 @@ public:
     [[nodiscard]] std::uint32_t target(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const;
     [[nodiscard]] std::uint64_t headroom(DisplayState display) const;
     [[nodiscard]] std::uint64_t reserve_left(const VramSnapshot& snapshot, std::uint64_t pool_bytes) const;
+    // A forced shrink must not inherit a previously elapsed growth delay.
+    void defer_growth() noexcept { grow_since_ = -1.0; }
     // A fixed allocation grew (positive) or shrank by `bytes` since sizing (the elastic KV pool, design
     // §19.3.11): it is not the reserve's use.
     void account_fixed(std::int64_t bytes) noexcept {

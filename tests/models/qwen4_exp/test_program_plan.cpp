@@ -236,6 +236,7 @@ void dense_and_ple_free_plans() {
         set(bad);
         check(plan_refuses(bad, dense, flag), std::string("a dense model refuses ") + flag);
     };
+    refused("Tethys YaRN 2x", [](q4::ProgramOptions& x) { x.yarn_factor = 2.0; });
     refused("--partial-ram-residency", [](q4::ProgramOptions& x) { x.partial_ram_residency = true; });
     refused("--cpu-verify-misses", [](q4::ProgramOptions& x) {
         x.cpu_verify_misses = true;
@@ -280,6 +281,7 @@ void dense_and_ple_free_plans() {
         set(bad);
         check(plan_refuses(bad, routed, flag, strides), std::string("the 35B-A3B shape refuses ") + flag);
     };
+    routed_refuses("Tethys YaRN 2x", [](q4::ProgramOptions& x) { x.yarn_factor = 2.0; });
     routed_refuses("--cpu-verify-misses", [](q4::ProgramOptions& x) {
         x.cpu_verify_misses = true;
         x.mtp_draft_tokens  = 1;
@@ -390,24 +392,31 @@ int main() {
         q4::ProgramOptions on = off;
         on.shared_expert_stream = true;
         check(q4::shared_expert_columns(on) == 1024, "the prefill chunk is the widest static call");
-        check(q4::plan_shared_expert_workspace(on, c) == op_capacity(1024),
-              "on plans exactly the Linear Op's capacity at the prefill chunk");
-        for (const std::int32_t t : {1, 8, 9, 300, 4096}) {
+        check(q4::plan_shared_expert_workspace(on, c) == ex::Forward::shared_expert_workspace_bytes(c, 1024),
+              "the plan uses the configuration bound at the prefill chunk");
+        check(q4::plan_shared_expert_workspace(on, c) >= op_capacity(1024),
+              "the plan covers every registered Linear Op at the prefill chunk");
+        for (const std::int32_t t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 300, 4096}) {
             check(ex::Forward::shared_expert_workspace_bytes(c, t) >= op_capacity(t),
                   "the configuration's bound covers the Op's capacity at " + std::to_string(t) + " columns");
         }
 
         // The carve a block takes: the Op's capacity over its three Linears (never empty).
         const ex::MoeParameters block = shared_expert(QType::GGML_IQ3_S, QType::GGML_Q8_0);
-        // Decode widths take no Q8_1 rows: only the sm_70 staged GGML route's room (its builds), else nothing.
-        const std::size_t staged =
-            std::max(ops::linear_workspace_capacity_bytes(QType::GGML_IQ3_S, kShared, kHidden, ops::LinearPolicy::AllowA8, 1, 8),
-                     ops::linear_workspace_capacity_bytes(QType::GGML_Q8_0, kHidden, kShared, ops::LinearPolicy::AllowA8, 1, 8));
-        check(ex::Forward::shared_expert_scratch_bytes(block, 1, 8) == std::max<std::size_t>(256, staged),
-              "decode widths take only the staged route's room (the carve is at least 256 bytes)");
-        check(ex::Forward::shared_expert_scratch_bytes(block, 1, 1024) ==
-                  ops::linear_workspace_capacity_bytes(QType::GGML_IQ3_S, kShared, kHidden, ops::LinearPolicy::AllowA8, 1, 1024),
-              "the carve is the widest input's Q8_1 rows (gate/up), as the Op reports");
+        for (std::int32_t t = 1; t <= 8; ++t) {
+            const auto need = std::max({std::size_t{256},
+                ops::linear_workspace_capacity_bytes(QType::GGML_IQ3_S, kShared, kHidden, ops::LinearPolicy::AllowA8, 1, t),
+                ops::linear_workspace_capacity_bytes(QType::GGML_Q8_0, kHidden, kShared, ops::LinearPolicy::AllowA8, 1, t)});
+            check(ex::Forward::shared_expert_scratch_bytes(block, 1, t) == need,
+                  "decode carve matches the Linear Op, including staged decode");
+            check(need <= ex::Forward::shared_expert_workspace_bytes(c, t),
+                  "decode carve fits the configuration's bound");
+        }
+        const auto prefill_need = std::max({std::size_t{256},
+            ops::linear_workspace_capacity_bytes(QType::GGML_IQ3_S, kShared, kHidden, ops::LinearPolicy::AllowA8, 1, 1024),
+            ops::linear_workspace_capacity_bytes(QType::GGML_Q8_0, kHidden, kShared, ops::LinearPolicy::AllowA8, 1, 1024)});
+        check(ex::Forward::shared_expert_scratch_bytes(block, 1, 1024) == prefill_need,
+              "prefill carve matches the maximum Linear Op capacity including tensor-core staging");
         check(ex::Forward::shared_expert_scratch_bytes(block, 1, 1024) <= q4::plan_shared_expert_workspace(on, c),
               "a block's carve fits the plan");
 

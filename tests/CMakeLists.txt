@@ -16,5 +16,26 @@ include(ops/tests.cmake)
 
 ninfer_finalize_bundle(ninfer_tests)
 
+# Optional focused Tethys validation bundle. Reuses the original test OBJECT libraries
+# and normal CMake link dependencies; the full upstream bundle and CTest registration
+# are unchanged. Useful for SM70 bring-up without compiling unrelated test programs.
+option(NINFER_TETHYS_VALIDATION_BUNDLE "Build the focused Tethys regression bundle" OFF)
+if(NINFER_TETHYS_VALIDATION_BUNDLE AND NOT NINFER_HOST_ONLY)
+  set_property(GLOBAL PROPERTY NINFER_BUNDLE_ninfer_tethys_tests_PROGRAMS
+    ninfer_decode_graph_test
+    ninfer_rope_test
+    ninfer_qsa_test
+    ninfer_qwen4_exp_memory_plan_test
+    ninfer_qwen4_exp_program_plan_test
+    ninfer_qwen4_exp_context_cache_test
+    ninfer_qwen4_exp_expert_cache_test
+    ninfer_qwen4_exp_rope_positions_test
+    ninfer_qwen4_exp_ram_slots_test
+    ninfer_qwen4_exp_engine_real_test
+    ninfer_qwen4_exp_vision_engine_real_test
+    ninfer_qwen4_exp_mtp_real_test)
+  ninfer_finalize_bundle(ninfer_tethys_tests)
+endif()
+
 # After every test above exists: label each one cpu or gpu (see the file for what that means).
 include(cmake/TestGpuClasses.cmake)
