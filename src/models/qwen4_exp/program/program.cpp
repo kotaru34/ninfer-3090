@@ -817,6 +817,9 @@ Layout plan_layout(const ProgramOptions& o, const TextConfig& c, std::uint32_t p
                                     "verifies and --mtp-fixed always verifies --draft-tokens: use one of them");
     }
     if (o.dflash2) {
+        if (o.yarn_factor > 1.0) {
+            throw std::invalid_argument("Tethys YaRN 2x with DFlash2 is not validated; use --spec mtp or none");
+        }
         if (o.mtp_draft_tokens == 0 || o.max_concurrency != 1) {
             throw std::invalid_argument(M + ": the DFlash2 drafter (--spec dflash2) needs MTP drafts and one lane (--max-concurrency 1)");
         }

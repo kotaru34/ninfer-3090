@@ -279,6 +279,17 @@ void dense_and_ple_free_plans() {
         bad.yarn_factor = 2.0;
         check(plan_refuses(bad, routed, "Tethys YaRN 2x", strides), "the 35B-A3B shape refuses Flash-Next YaRN");
     }
+    // Native 1M must remain available, independently of the Flash-Next extension.
+    {
+        auto native = routed;
+        native.max_position_embeddings = 1048576;
+        q4::ProgramOptions million = kept;
+        million.max_context = 1048576;
+        check(plan_passes_host_checks(million, native, strides),
+              "the 35B-A3B native 1M plan is not limited by Tethys 512K");
+        million.max_context = 1048577;
+        check(plan_refuses(million, native, "max_context", strides), "the native 1M bound is enforced");
+    }
     // The CPU miss service serves the 35B-A3B's [256, 2048, 512] experts too.
     {
         q4::ProgramOptions cpu = kept;

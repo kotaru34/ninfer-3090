@@ -425,6 +425,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     }
     const double yarn_factor = yarn_setting == "2" ? 2.0 : 1.0;
     if (yarn_factor > 1.0) {
+        if (dflash2) {
+            throw std::invalid_argument("Tethys YaRN 2x with DFlash2 is not validated; use --spec mtp or none");
+        }
         if (report_tag != "qwen3.8-flash-next" || native_context != 262144 ||
             config.rope.rotary_dim != 64 || config.attention.head_dim != 256) {
             throw std::invalid_argument("Tethys YaRN 2x requires Flash-Next with native 262144 and D256/R64");

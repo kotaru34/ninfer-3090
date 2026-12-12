@@ -1,3 +1,25 @@
+# NInfer Tethys — 0.25 integration candidate
+
+This downstream fork is maintained for Tethys on Tesla V100 32 GB (SM70). The branch
+`tethys/integration-0.25.0` preserves the previously tested 0.23 Tethys history and
+merges upstream 0.25.0. **Source integration only until the SM70 build and real-model
+acceptance pass.** It is not a production release.
+
+- Opt-in `NINFER_TETHYS_YARN_FACTOR=2`: Flash-Next D256/R64, native 262144, logical
+  524288. Native Qwen4 1M remains available with the factor unset or 1.
+- Retains the targeted Tethys CUDA graph instantiation OOM recovery. Neither all
+  CUDA OOMs nor compatibility with every newly added execution path are claimed.
+- Preserves upstream 0.25 endpoint retention (#747), native 1M QSA, image history
+  changes, new Qwen4 expert paths and the one-lane resident resume optimization.
+- DFlash2 + Tethys YaRN is explicitly not supported until tested; ordinary MTP and
+  unscaled upstream DFlash2 are not restricted by this guard.
+
+See the [0.25 integration audit](docs/tethys/0.25-integration-audit.md), the
+[historical 0.23 audit](docs/tethys/0.23-integration-audit.md), and the upstream
+documentation below. Upstream benchmarks are not Tethys measurements.
+
+---
+
 # NInfer-3090
 
 [![Release](https://img.shields.io/github/v/release/ashalliants/ninfer-3090?label=release&color=2a78d6)](https://github.com/ashalliants/ninfer-3090/releases/latest)
