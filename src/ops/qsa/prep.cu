@@ -67,6 +67,10 @@ __device__ __forceinline__ void norm_rotate(float (&x)[4], const bf16* __restric
     }
     float c, s;
     rope_sincos(rope[(lane % 3) * rope_stride], table.inverse_frequency[lane], c, s);
+    if (table.attention_factor != 1.0F) {
+        c *= table.attention_factor;
+        s *= table.attention_factor;
+    }
     const float a = x[0], b = x[1];
     x[0]          = a * c - b * s;
     x[1]          = b * c + a * s;
@@ -183,6 +187,11 @@ void qsa_commit_tails_launch(const Tensor& raw_keys, const Tensor& positions,
 
 QsaRopeTable qsa_rope_table(const QsaIndexerGeometry& geometry) {
     QsaRopeTable table{};
+    if (geometry.yarn) {
+        for (int i = 0; i < kHalfRot; ++i) table.inverse_frequency[i] = geometry.yarn->inverse_frequency[i];
+        table.attention_factor = static_cast<float>(geometry.yarn->attention_factor);
+        return table;
+    }
     for (int i = 0; i < kHalfRot; ++i) {
         table.inverse_frequency[i] =
             std::pow(static_cast<double>(geometry.theta),

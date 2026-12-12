@@ -32,6 +32,7 @@ struct Geometry {
     int axes;
     int tokens;
     float theta;
+    bool yarn = false;
 };
 
 std::size_t dense_elements(int head_dim, int heads, int tokens) {
@@ -93,13 +94,22 @@ std::vector<double> rope_oracle(const std::vector<float>& input, const std::vect
                     axis     = geometry.axes == 3 ? pair % 3 : 0;
                     exponent = -2.0 * static_cast<double>(pair) / geometry.rotary_dim;
                 }
-                const double frequency = std::pow(static_cast<double>(geometry.theta), exponent);
+                double frequency = std::pow(static_cast<double>(geometry.theta), exponent);
+                double magnitude = 1.0;
+                if (geometry.yarn) {
+                    constexpr double pi = 3.14159265358979323846;
+                    constexpr double original = 262144.0;
+                    const double low = std::max(0.0, std::floor(32 * std::log(original / (32 * 2 * pi)) / std::log(geometry.theta)));
+                    const double high = std::min(63.0, std::ceil(32 * std::log(original / (2 * pi)) / std::log(geometry.theta)));
+                    frequency *= 1.0 - 0.5 * std::clamp((pair - low) / (high - low), 0.0, 1.0);
+                    magnitude += 0.1 * std::log(2.0);
+                }
                 const double phase =
                     static_cast<double>(
                         positions[static_cast<std::size_t>(axis) * geometry.tokens + token]) *
                     frequency;
-                const double cosine  = std::cos(phase);
-                const double sine    = std::sin(phase);
+                const double cosine  = magnitude * std::cos(phase);
+                const double sine    = magnitude * std::sin(phase);
                 const std::size_t lo = dense_index(geometry.head_dim, heads, token, head, pair);
                 const std::size_t hi =
                     dense_index(geometry.head_dim, heads, token, head, pair + half);
@@ -272,7 +282,11 @@ int run_pair_case(DeviceExecutionView execution, const Geometry& geometry, int q
     q_tensor.nb[2] = static_cast<std::int64_t>(q_stride) * sizeof(std::uint16_t);
     k_tensor.nb[2] = static_cast<std::int64_t>(k_stride) * sizeof(std::uint16_t);
 
-    ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, q_tensor, k_tensor, execution);
+    const auto rotate = [&](DeviceExecutionView exec) {
+        if (geometry.yarn) ops::rope_yarn(position_tensor, ops::yarn_schedule64(geometry.theta, 262144, 2), q_tensor, &k_tensor, exec);
+        else ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, q_tensor, k_tensor, exec);
+    };
+    rotate(execution);
     cuda_synchronize();
 
     if (graph) {
@@ -281,8 +295,7 @@ int run_pair_case(DeviceExecutionView execution, const Geometry& geometry, int q
         cudaGraphExec_t executable;
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-        ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, q_tensor, k_tensor,
-                  execution.on_stream(stream));
+        rotate(execution.on_stream(stream));
         CUDA_CHECK(cudaStreamEndCapture(stream, &captured));
         CUDA_CHECK(cudaGraphInstantiate(&executable, captured, nullptr, nullptr, 0));
         for (int replay = 0; replay < 2; ++replay) {
@@ -345,7 +358,8 @@ int run_single_case(DeviceExecutionView execution, const Geometry& geometry, int
     Tensor position_tensor(position_device.data(), DType::I32, {geometry.tokens, geometry.axes});
     Tensor tensor(device.data(), DType::BF16, {geometry.head_dim, heads, geometry.tokens});
     tensor.nb[2] = static_cast<std::int64_t>(token_stride) * sizeof(std::uint16_t);
-    ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, tensor, execution);
+    if (geometry.yarn) ops::rope_yarn(position_tensor, ops::yarn_schedule64(geometry.theta, 262144, 2), tensor, nullptr, execution);
+    else ops::rope(position_tensor, geometry.rotary_dim, geometry.theta, tensor, execution);
     cuda_synchronize();
 
     const auto got          = from_device<std::uint16_t>(device.data(), storage.size());
@@ -454,6 +468,10 @@ int main() {
     DeviceContext device;
     const auto execution = device.execution_view().on_stream(nullptr);
     int failures         = 0;
+
+    failures += run_pair_case(execution, {"YaRN boundary", 256, 64, 1, 16, kTextTheta, true}, 24, 2, 262140);
+    failures += run_pair_case(execution, {"YaRN high MRoPE graph", 256, 64, 3, 16, kTextTheta, true}, 24, 2, 524000, 16, 8, 0, true);
+    failures += run_single_case(execution, {"YaRN MTP KV-only", 256, 64, 3, 8, kTextTheta, true}, 2, 524000, 8);
 
     // Text pair form: both registered checkpoint geometries, decode/prefill, and 1-D/MRoPE.
     for (int axes : {1, 3}) {

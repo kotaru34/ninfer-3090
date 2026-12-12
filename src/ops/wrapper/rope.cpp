@@ -145,4 +145,23 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x,
     detail::rope_single_launch(positions, rotary_dim, theta, x, execution);
 }
 
+void rope_yarn(const Tensor& positions, const YarnSchedule64& schedule, Tensor& q, Tensor* k,
+               DeviceExecutionView execution) {
+    require_common(positions, 64, 1.0F, execution);
+    const auto tokens = q.ne[2];
+    const auto axes = position_axes(positions, tokens);
+    if (axes != 1 && axes != 3) throw std::invalid_argument("YaRN requires text or MRoPE positions");
+    const auto check = [&](const Tensor& x) {
+        if (x.dtype != DType::BF16 || (tokens > 0 && !x.data))
+            throw std::invalid_argument("YaRN requires BF16 tensor storage");
+        require_tensor_layout(x, "YaRN tensor", 256, x.ne[1], tokens);
+        (void)numel_allow_zero(x, "YaRN tensor");
+    };
+    check(q);
+    if (k) check(*k);
+    if (tokens == 0) return;
+    require_positions_storage(positions);
+    detail::rope_yarn_launch(positions, schedule, q, k, execution);
+}
+
 } // namespace ninfer::ops

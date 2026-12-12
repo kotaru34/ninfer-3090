@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/tensor.h"
+#include "ninfer/ops/rope_yarn.h"
 
 namespace ninfer::ops {
 
@@ -40,5 +41,8 @@ void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tenso
 // from x; Q versus K role does not change the transformation.
 void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x,
           DeviceExecutionView execution);
+
+void rope_yarn(const Tensor& positions, const YarnSchedule64& schedule, Tensor& q, Tensor* k,
+               DeviceExecutionView execution);
 
 } // namespace ninfer::ops

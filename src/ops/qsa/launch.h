@@ -48,6 +48,7 @@ inline constexpr std::int32_t kQsaScoreBlockTile = 64;
 // Index rotation inverse frequencies, computed once per call on the host in FP64.
 struct QsaRopeTable {
     double inverse_frequency[kQsaRotaryDim / 2];
+    float attention_factor = 1.0F;
 };
 
 [[nodiscard]] QsaRopeTable qsa_rope_table(const QsaIndexerGeometry& geometry);

@@ -169,6 +169,22 @@ ninfer_add_test_variant(ninfer_qwen4_exp_endpoint_room_real_test
   ninfer_qwen4_exp_engine_real_test --endpoint-room)
 set_tests_properties(ninfer_qwen4_exp_endpoint_room_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+
+# Real model, exclusive GPU: injected graph allocation failure, worker recovery,
+# physical expert-pool shrink and exact greedy output against a pre-fault eager
+# reference. Select explicitly with ctest -L graph_oom_recovery.
+ninfer_add_test_variant(ninfer_qwen4_exp_graph_oom_recovery_test
+  ninfer_qwen4_exp_engine_real_test --graph-oom-recovery)
+ninfer_add_test_variant(ninfer_qwen4_exp_graph_oom_recovery_mtp_test
+  ninfer_qwen4_exp_engine_real_test --graph-oom-recovery --mtp)
+ninfer_add_test_variant(ninfer_qwen4_exp_graph_oom_recovery_flag_test
+  ninfer_qwen4_exp_engine_real_test --graph-oom-recovery --mtp --ngram-flag-wait)
+set_tests_properties(
+  ninfer_qwen4_exp_graph_oom_recovery_test
+  ninfer_qwen4_exp_graph_oom_recovery_mtp_test
+  ninfer_qwen4_exp_graph_oom_recovery_flag_test
+  PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 900 LABELS "gpu;graph_oom_recovery")
+
 # GPU, real artifact with the MTP drafter (skips otherwise): mtp_constrained_matches_plain, the
 # engine test's --mtp-constrained mode. A greedy JSON-schema request under --spec mtp's default (MTP
 # rounds, a grammar mask per verified position) gives the ids of --no-mtp-constrained's plain rounds.
