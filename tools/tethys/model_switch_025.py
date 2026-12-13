@@ -18,6 +18,7 @@ GUARD="tethys-power-guard.timer"
 PIN="177733e6a57a1c2c3612b9a1479b60abaa34cc27e9a1dbb810c4c9c333ccc360"
 BUILD="0.25.0-rtx3090+edd40baaf"
 QID="qwen4-35b-a3b-q8-native1m"
+VECTOR_SHA="eba9e50324261b8769ac177c40e49f6af7c00c817f61d5835ff956f59f30c515"
 UNIT=Path("/etc/systemd/system/ninfer.service")
 DROPINS={"zz-tethys-power-backend.conf","zzz-tethys-driver-required.conf"}
 TUNING={"kv-dtype":"int8","prefill-chunk":1024,"max-pending-requests":16,
@@ -107,7 +108,7 @@ def diagnostics():
             "-u","tethys-power-guard.service","-n","70","--no-pager"],check=False)
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("action",choices=("plan","stage","qwen4","flash-next"))
+    ap.add_argument("action",choices=("plan","stage","qwen4","qwen4-vector","flash-next"))
     opt=ap.parse_args()
     require(os.geteuid()==0 and os.environ.get("SUDO_USER") not in (None,"root"),
             "run via sudo as service owner")
@@ -120,6 +121,8 @@ def main():
     saved=profiles/"systemd"
     flash=saved/"ninfer-0.25.0.service"
     qwen=saved/"ninfer-qwen4-native-1m.service"
+    qwenvec=saved/"ninfer-qwen4-native-1m-vector.service"
+    vector=b/"vectors/qwen4-35b-cvec.gguf"
     config=profiles/"qwen4-native-1m.json"
     flashmodel=b/"models/flash-next/qwen4exp-iq2xs-mtp-vision.ninfer"
     model=b/"models/qwen4-35b-a3b/qwen4_35b_a3b_q8_0_vision.ninfer"
@@ -128,6 +131,8 @@ def main():
     store=cache/"context-store/qwen4-q8-native1m-v025"
     expert=cache/"expert-state/v025-qwen4-q8.expert-state"
     log=b/"logs/qwen4-q8-native1m.jsonl"
+    vector_store=cache/"context-store/qwen4-q8-native1m-vector-v025"
+    vector_log=b/"logs/qwen4-q8-native1m-vector.jsonl"
     require(regular(binary) and digest(binary)==PIN,"wrong binary")
     require(current.is_symlink() and current.resolve()==binary.parent,"current must be accepted 0.25")
     require(regular(flash) and regular(UNIT),"missing saved or active unit")
@@ -180,6 +185,13 @@ def main():
         else:
             lines.append(line)
     qt="\n".join(lines)+"\n"
+    # Separate evaluation profile, same model weights and GPU-only compute.
+    va=[str(vector_store) if x==str(store) else str(vector_log) if x==str(log) else x for x in args]
+    va.extend(["--graft","qwen4-cvec="+str(vector),"--default-graft","qwen4-cvec"])
+    gpu_only(va)
+    vt=qt.replace("ExecStart=:"+str(current/"ninfer-serve")+" "+" ".join(q(x) for x in args),
+                  "ExecStart=:"+str(current/"ninfer-serve")+" "+" ".join(q(x) for x in va),1)
+    require(vt!=qt,"vector command construction failed")
     # Accept only the exact old generated Qwen unit for a one-way correction.
     # This permits migration of a running/staged profile without accepting
     # arbitrary edits or falling back to CPU arithmetic on failure.
@@ -192,7 +204,9 @@ def main():
     require(flash_exec.startswith("ExecStart=:"),"unexpected Flash ExecStart")
     gpu_only(shlex.split(flash_exec[len("ExecStart=:"):]))
     active_text=UNIT.read_text()
-    require(active_text in (ft,qt,legacy_qt),"active unit differs from known profiles; no changes")
+    require(active_text in (ft,qt,legacy_qt,vt),"active unit differs from known profiles; no changes")
+    if opt.action=="qwen4-vector" or active_text==vt:
+        require(regular(vector) and digest(vector)==VECTOR_SHA,"Qwen4 vector missing or SHA256 mismatch")
     old_model=flashmodel if active_text==ft else model
     old_ids=models()
     live=read_argv(p)
@@ -206,6 +220,8 @@ def main():
     for path,allowed in ((config,(json.dumps(TUNING,indent=2)+"\n",)),(qwen,(qt,legacy_qt))):
         require(not path.is_symlink() and (not path.exists() or
                 (regular(path) and path.read_text() in allowed)),"profile conflict: "+str(path))
+    require(not qwenvec.is_symlink() and (not qwenvec.exists() or
+            (regular(qwenvec) and qwenvec.read_text()==vt)),"vector profile conflict")
     print("LIVE_MODEL",old_ids,flush=True)
     print("PLAN Qwen4: native 1048576, C1, MTP3, GPU-only expert compute, INT8 KV, vision",flush=True)
     print("PLAN host 8192 MiB, 24 GiB persistent store; no NVMe scratch; no graft",flush=True)
@@ -235,9 +251,12 @@ def main():
     if opt.action=="stage":
         print("STAGE_PASS",config,qwen,flush=True)
         return
-    target=qt if opt.action=="qwen4" else ft
-    target_model=model if opt.action=="qwen4" else flashmodel
-    target_id=QID if opt.action=="qwen4" else None
+    if opt.action=="qwen4-vector":
+        mkdir(vector_store)
+        save(qwenvec,vt)
+    target=vt if opt.action=="qwen4-vector" else qt if opt.action=="qwen4" else ft
+    target_model=flashmodel if opt.action=="flash-next" else model
+    target_id=None if opt.action=="flash-next" else QID
     if active_text==target:
         print("ALREADY_ACTIVE",old_ids,flush=True)
         return
@@ -259,7 +278,9 @@ def main():
         run("systemctl","daemon-reload")
         run("systemctl","start",*STACK)
         ids=ready(binary,b,target_model,target_id)
-        print("MODEL_SWITCH_PASS",ids,"backup",backup,flush=True)
+        target_exec=next(x for x in target.splitlines() if x.startswith("ExecStart=:"))
+        require(read_argv(get_pid())==shlex.split(target_exec[len("ExecStart=:"):]),"live argv differs from selected profile")
+        print("MODEL_SWITCH_PASS",ids,"profile",opt.action,"backup",backup,flush=True)
     except BaseException:
         diagnostics()
         print("SWITCH_FAILED: restore previous model profile",flush=True)
