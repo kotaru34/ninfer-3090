@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pwd
 import shutil
+import shlex
 import signal
 import subprocess as sp
 import time
@@ -54,6 +55,15 @@ def get_pid():
     return int(out("systemctl","show","-p","MainPID","--value",STACK[0]))
 def read_argv(pid):
     return [os.fsdecode(x) for x in (Path("/proc")/str(pid)/"cmdline").read_bytes().split(b"\0") if x]
+def gpu_only(args):
+    # Tethys CPU is unsuitable for routed-expert arithmetic. RAM residency,
+    # CPU scheduling/tokenization and ordinary DMA remain allowed.
+    require(not any(x=="--cpu-verify-misses" or x.startswith("--cpu-verify-misses=")
+                    or x=="--cpu-verify-workers" or x.startswith("--cpu-verify-workers=")
+                    for x in args),"CPU expert verification forbidden on Tethys")
+    require(args.count("--prefill-cpu-share")==1 and
+            args[args.index("--prefill-cpu-share")+1]=="0",
+            "Tethys requires explicit --prefill-cpu-share 0")
 def models():
     return [x["id"] for x in request("/v1/models")["data"]]
 def ready(binary,base,model,expected_id=None,seconds=1800):
@@ -68,7 +78,9 @@ def ready(binary,base,model,expected_id=None,seconds=1800):
         proc=Path("/proc")/str(p)
         require((proc/"exe").resolve()==binary,"unexpected live executable")
         require((proc/"cwd").resolve()==base,"unexpected working directory")
-        require(str(model) in read_argv(p),"wrong live model artifact")
+        live=read_argv(p)
+        require(str(model) in live,"wrong live model artifact")
+        gpu_only(live)
         now=time.monotonic()
         try:
             ok=request("/health").get("version")==BUILD
@@ -141,13 +153,14 @@ def main():
     # Model-specific flags from pinned run.sh qwen4-35b-a3b/tuned.
     # No Flash-Next graft, hot embedding split, YaRN scaling, disk scratch or
     # DFlash2 drafter. Keep 1M envelope, native QSA, MTP3, BF16 HC.
+    # Never offload expert arithmetic to the Tethys CPU.
     args=[str(model),"--host","127.0.0.1","--port","8081",
           "--allowed-host","bs-tethys-core","--allowed-host","bs-tethys-core.local",
           "--allowed-host","host.docker.internal","--model-id",QID,
           "--config",str(config),"--max-concurrency","1","--max-context","1048576",
           "--kv-capacity","1048576","--spec","mtp","--draft-tokens","3",
           "--mtp-joint-acceptance","--mtp-staged-drafts","--gdn-async-commit",
-          "--cpu-verify-misses","--cpu-verify-workers","6",
+          "--prefill-cpu-share","0",
           "--vision","--host-context-mib","8192","--context-store",str(store),
           "--context-store-max-gib","24","--context-store-ttl-hours","0",
           "--allow-unlocked-host-memory","--ngram-volume",str(ngram),
@@ -167,18 +180,34 @@ def main():
         else:
             lines.append(line)
     qt="\n".join(lines)+"\n"
+    # Accept only the exact old generated Qwen unit for a one-way correction.
+    # This permits migration of a running/staged profile without accepting
+    # arbitrary edits or falling back to CPU arithmetic on failure.
+    marker=q("--prefill-cpu-share")+" "+q("0")
+    require(qt.count(marker)==1,"unexpected GPU-only unit")
+    legacy_qt=qt.replace(marker," ".join(q(x) for x in
+                         ("--cpu-verify-misses","--cpu-verify-workers","6")),1)
+    gpu_only(args)
+    flash_exec=next(x for x in ft.splitlines() if x.startswith("ExecStart="))
+    require(flash_exec.startswith("ExecStart=:"),"unexpected Flash ExecStart")
+    gpu_only(shlex.split(flash_exec[len("ExecStart=:"):]))
     active_text=UNIT.read_text()
-    require(active_text in (ft,qt),"active unit differs from known profiles; no changes")
+    require(active_text in (ft,qt,legacy_qt),"active unit differs from known profiles; no changes")
     old_model=flashmodel if active_text==ft else model
     old_ids=models()
-    require(str(old_model) in read_argv(p),"active argv does not match profile")
+    live=read_argv(p)
+    require(str(old_model) in live,"active argv does not match profile")
+    if active_text!=legacy_qt:
+        gpu_only(live)
+    else:
+        print("LEGACY_CPU_PROFILE: correction required; rollback target Flash-Next",flush=True)
     require(shutil.disk_usage(b).free>=35*1024**3 or opt.action=="flash-next",
             "less than 35 GiB free for new store")
-    for path,content in ((config,json.dumps(TUNING,indent=2)+"\n"),(qwen,qt)):
+    for path,allowed in ((config,(json.dumps(TUNING,indent=2)+"\n",)),(qwen,(qt,legacy_qt))):
         require(not path.is_symlink() and (not path.exists() or
-                (regular(path) and path.read_text()==content)),"profile conflict: "+str(path))
+                (regular(path) and path.read_text() in allowed)),"profile conflict: "+str(path))
     print("LIVE_MODEL",old_ids,flush=True)
-    print("PLAN Qwen4: native 1048576, C1, MTP3, CPU misses 6 workers, INT8 KV, vision",flush=True)
+    print("PLAN Qwen4: native 1048576, C1, MTP3, GPU-only expert compute, INT8 KV, vision",flush=True)
     print("PLAN host 8192 MiB, 24 GiB persistent store; no NVMe scratch; no graft",flush=True)
     print("PLAN separate model id, expert state, cache and measurement log",flush=True)
     if opt.action=="plan":
@@ -195,7 +224,14 @@ def main():
     for d in (store,expert.parent,log.parent,saved):
         mkdir(d)
     save(config,json.dumps(TUNING,indent=2)+"\n")
-    save(qwen,qt)
+    if qwen.exists() and qwen.read_text()==legacy_qt:
+        tmp=qwen.with_suffix(".service.gpu-only-tmp")
+        require(not tmp.exists() and not tmp.is_symlink(),"stale profile temporary file")
+        save(tmp,qt)
+        os.replace(tmp,qwen)
+        print("UPDATED_QWEN_PROFILE_GPU_ONLY",flush=True)
+    else:
+        save(qwen,qt)
     if opt.action=="stage":
         print("STAGE_PASS",config,qwen,flush=True)
         return
@@ -228,10 +264,14 @@ def main():
         diagnostics()
         print("SWITCH_FAILED: restore previous model profile",flush=True)
         run("systemctl","stop",*STACK)
-        write_unit(active_text)
+        # A failed correction must never restart the forbidden CPU profile.
+        rollback_text=ft if active_text==legacy_qt else active_text
+        rollback_model=flashmodel if active_text==legacy_qt else old_model
+        rollback_id=None if active_text==legacy_qt else (old_ids[0] if old_ids else None)
+        write_unit(rollback_text)
         run("systemctl","daemon-reload")
         run("systemctl","start",*STACK)
-        ids=ready(binary,b,old_model,old_ids[0] if old_ids else None)
+        ids=ready(binary,b,rollback_model,rollback_id)
         print("MODEL_ROLLBACK_PASS",ids,flush=True)
         raise
 if __name__=="__main__":
