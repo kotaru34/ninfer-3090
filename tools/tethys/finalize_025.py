@@ -221,8 +221,11 @@ def main():
     rollbacktext=consolidated.replace("ExecStart="+start,"ExecStart=:"+oldargs[0]+" "+" ".join(quote(x) for x in oldargs[1:]),1)
     require(OLDNAME not in rollbacktext,"legacy path in rollback unit")
     profiles=b/"profiles/systemd"
-    for path in (profiles/"ninfer-0.23.0.service",profiles/"ninfer-0.25.0.service"):
-        require(not path.exists() and not path.is_symlink(),"saved unit already exists: "+str(path))
+    for path,content in ((profiles/"ninfer-0.23.0.service",rollbacktext),
+                         (profiles/"ninfer-0.25.0.service",consolidated)):
+        require(not path.is_symlink() and (not path.exists() or
+                (regular(path) and path.read_text()==content)),
+                "saved unit differs: "+str(path))
     print("PLAN: preserve 0.25 live argv, change only cwd and unit layout",flush=True)
     print("PLAN: keep power and driver drop-ins, 0.23 backend and caches",flush=True)
     print("PLAN: unlink six legacy weight names; retain one regular file per asset",flush=True)
