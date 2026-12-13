@@ -15,6 +15,8 @@ import time
 import urllib.request
 
 UNIT="ninfer.service"
+STACK=(UNIT,"ninfer-nvml-helper.service","ninfer-power-proxy.service")
+GUARD="tethys-power-guard.timer"
 PIN="177733e6a57a1c2c3612b9a1479b60abaa34cc27e9a1dbb810c4c9c333ccc360"
 OLDNAME="ninfer-v100-linux-x64-0.20.0-rtx3090"
 MODEL="qwen4exp-iq2xs-mtp-vision.ninfer"
@@ -77,19 +79,52 @@ def pid():
 def argv(p):
     return [os.fsdecode(x) for x in (Path("/proc")/str(p)/"cmdline").read_bytes().split(b"\0") if x]
 
-def ready(binary,cwd,args,seconds=300):
+def stack_states():
+    return {u:out("systemctl","show","-p","ActiveState","--value",u) for u in STACK}
+
+def require_stack():
+    states=stack_states()
+    require(all(v=="active" for v in states.values()),"incomplete power stack: "+str(states))
+    require(out("systemctl","is-active",GUARD)=="active","power guard timer inactive")
+
+def diagnostics():
+    sp.run(["systemctl","status","--no-pager","-l",*STACK,GUARD],check=False)
+    sp.run(["journalctl","-u",UNIT,"-u","ninfer-nvml-helper.service",
+            "-u","ninfer-power-proxy.service","-u","tethys-power-guard.service",
+            "-n","60","--no-pager"],check=False)
+
+def ready(binary,cwd,args,seconds=1800):
     until=time.monotonic()+seconds
-    while time.monotonic()<until:
-        p=pid()
-        try:
-            if p>0 and health() and (Path("/proc")/str(p)/"exe").resolve()==binary.resolve():
-                require((Path("/proc")/str(p)/"cwd").resolve()==cwd,"unexpected working directory")
-                require(argv(p)==args,"running argv changed")
-                return
-        except FileNotFoundError:
-            pass
-        time.sleep(2)
-    raise RuntimeError("0.25 readiness timeout")
+    initial_pid=pid()
+    healthy_since=None
+    next_report=0
+    try:
+        require(initial_pid>0,"server has no main PID after stack start")
+        while time.monotonic()<until:
+            require_stack()
+            p=pid()
+            require(p==initial_pid,"NInfer main PID disappeared or changed during startup")
+            proc=Path("/proc")/str(p)
+            require((proc/"exe").resolve()==binary.resolve(),"unexpected server executable")
+            require((proc/"cwd").resolve()==cwd,"unexpected working directory")
+            require(argv(p)==args,"running argv changed")
+            now=time.monotonic()
+            if health():
+                if healthy_since is None:
+                    healthy_since=now
+                    print("HTTP_HEALTHY: checking full stack across guard cycles",flush=True)
+                if now-healthy_since>=35:
+                    return
+            else:
+                healthy_since=None
+            if now>=next_report:
+                print("STARTUP_WAIT: all three units active; PID",p,flush=True)
+                next_report=now+30
+            time.sleep(2)
+        raise RuntimeError("0.25 HTTP readiness timeout with full stack active")
+    except BaseException:
+        diagnostics()
+        raise
 
 def inventory(root):
     require(root.is_dir() and not root.is_symlink(),"unsafe tree: "+str(root))
@@ -134,6 +169,7 @@ def main():
         require(regular(f),"not a regular unit file: "+str(f))
     require(current.is_symlink() and current.resolve()==new.parent,"wrong current target")
     require(regular(new) and digest(new)==PIN,"0.25 binary identity mismatch")
+    require_stack()
     p=pid()
     require(p>0 and health() and (Path("/proc")/str(p)/"exe").resolve()==new,"0.25 not healthy")
     require((Path("/proc")/str(p)/"cwd").resolve()==old,"unexpected live cwd")
@@ -228,6 +264,7 @@ def main():
                 "saved unit differs: "+str(path))
     print("PLAN: preserve 0.25 live argv, change only cwd and unit layout",flush=True)
     print("PLAN: keep power and driver drop-ins, 0.23 backend and caches",flush=True)
+    print("PLAN: stop/start all three power-stack units; guard remains enabled",flush=True)
     print("PLAN: unlink six legacy weight names; retain one regular file per asset",flush=True)
     print("PLAN: retire 0.20/0.21 server binaries; retain unique 0.20 CLI in tools/",flush=True)
     print("PLAN: preserve profiles, vectors, small legacy metadata; no context-cache deletion",flush=True)
@@ -275,7 +312,7 @@ def main():
     for sig in (signal.SIGTERM,signal.SIGHUP):
         signal.signal(sig,abort)
     try:
-        run("systemctl","stop",UNIT)
+        run("systemctl","stop",*STACK)
         unused(old)
         unused(retired)
         old.rename(parked)
@@ -290,11 +327,11 @@ def main():
                 "driver dependency lost")
         require("/opt/ninfer-power/rust_clock_backend.py" in out("systemctl","show","-p","ExecStartPre","--value",UNIT),
                 "power preparation lost")
-        run("systemctl","start",UNIT)
+        run("systemctl","start",*STACK)
         ready(new,b,live)
     except BaseException:
         print("FINALIZE_FAILED: restoring prior 0.25 layout",flush=True)
-        run("systemctl","stop",UNIT)
+        run("systemctl","stop",*STACK)
         if parked.exists():
             parked.rename(old)
         if parked_retired.exists():
@@ -303,7 +340,7 @@ def main():
         for name in LEGACY_CONF:
             shutil.copy2(backup/name,dropdir/name)
         run("systemctl","daemon-reload")
-        run("systemctl","start",UNIT)
+        run("systemctl","start",*STACK)
         ready(new,old,live)
         print("ROLLBACK_PASS",flush=True)
         raise
@@ -333,6 +370,7 @@ def main():
     for src,dst in pairs:
         require(regular(dst) and dst.stat().st_nlink==1,"unexpected remaining model links")
         print("MODEL_SINGLE_LINK",dst,flush=True)
+    require_stack()
     require(health() and not old.exists(),"final health or layout check failed")
     print("FINALIZE_PASS",backup,flush=True)
 
