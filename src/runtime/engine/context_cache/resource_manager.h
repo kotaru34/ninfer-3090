@@ -632,6 +632,38 @@ public:
         commit_release(program, handles, cursor);
     }
 
+    // A repeatedly adopted conversation's rolling working set must make forward progress
+    // even if its next private checkpoint has no independent demand yet. The normal optional
+    // admission prices only the marginal suffix and can starve a hot agent loop forever.
+    // After that admission refuses, reclaim only older inactive history, in the usual ranked
+    // order, with OptionalWrite rights. Never displace the current or another live conversation,
+    // a newer proven holder, a pinned prefix, or a queued/binding reader. Commit only a full
+    // placement; the ordinary eviction hook preserves durable history where configured.
+    bool reclaim_rolling_host(Program& program, OwnerToken token, std::size_t bytes) {
+        constexpr ReclaimRights rights{.purpose = ReclaimPurpose::OptionalWrite};
+        auto decision = begin_reclaim(program, std::nullopt, rights);
+        const auto* owner = find_owner(token);
+        if (!owner || !owner->active || !owner->priority.reused || bytes == 0) { return false; }
+        std::vector<Handle> excluded;
+        for (const auto& entry : owners_) {
+            if (entry.active || (entry.priority.reused &&
+                                 entry.priority.last_demand >= owner->priority.last_demand)) {
+                for (const auto& point : entry.points) { excluded.push_back(point.handle); }
+            }
+        }
+        for (const auto& entry : shared_) {
+            if (entry.pinned || (entry.priority.reused &&
+                                 entry.priority.last_demand >= owner->priority.last_demand)) {
+                excluded.push_back(entry.handle);
+            }
+        }
+        const auto victims = host_victims(program, bytes, std::nullopt, {}, excluded,
+                                          std::nullopt, &decision, rights);
+        if (!victims || victims->empty()) { return false; }
+        commit_host_victims(program, *victims, decision);
+        return true;
+    }
+
     // Whether erase(handle, rights) may release it: the catalog references it, it is not a pinned
     // shared prefix, and no waiting request holds it beyond `rights`.
     [[nodiscard]] bool erasable(Handle handle, ReclaimRights rights = {}) const {

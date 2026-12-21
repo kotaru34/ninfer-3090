@@ -113,7 +113,23 @@ prompt (1.6-1.7 GB for a 158K-token vision chat in the same session) and is refu
 while a colder conversation holds the tier. That turn prefilled 135K tokens (about 8 minutes) five
 turns in a row.
 
-Gates: `ninfer_qwen4_exp_endpoint_room_test` (the fold and the victim choice, host only) and
+For a proven active continuation, optional admission may still refuse both its prompt-tail
+anchor and its endpoint: each new point has no independent demand, its marginal recovery gain is
+small, and a full tier can contain only expensive older history. In a long tool loop this refusal
+repeats even though every request adopts the same private prefix. After ordinary admission/reclaim
+refuses, the engine can place the final private capture group (within the endpoint reserve window)
+or the endpoint using `ResourceManager::reclaim_rolling_host`. This is a working-set write, not
+a grant to arbitrary optional anchors. It needs actual prefix reuse and a proven active owner;
+it uses ranked Host eviction with OptionalWrite rights and excludes the active owners (including
+the requesting dialogue), newer proven holders and pinned prefixes. Queued and binding readers
+remain protected. The normal durable eviction hook is used. It commits only a complete placement,
+and does not bypass token/state identity or erase the TurnClosure recovery point. If no eligible
+space exists it still safely skips the capture. A skipped endpoint can also be incompatible with
+the next tool serialization, so the final private prompt-tail anchor gets the same fallback.
+
+Gates: `ninfer_resource_manager_test` (saturated Host, marginal admission refusal, proven rolling
+placement, two live owners, queued reader, impossible request, and one-off refusal),
+`ninfer_qwen4_exp_endpoint_room_test` (the fold and the victim choice, host only) and
 `ninfer_qwen4_exp_endpoint_room_real_test` (a 40-turn chat through the frontend on a 512 MiB Host
 tier: no endpoint skipped, and at least one kept by releasing superseded points; real artifact).
 

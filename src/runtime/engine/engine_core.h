@@ -1918,9 +1918,19 @@ private:
             auto decision = resources_.begin_reclaim(program, admission);
             const auto victims =
                 resources_.host_victims(program, need->host_bytes, std::nullopt, {}, {}, admission, &decision);
-            if (!victims || victims->empty()) { return; }
-            resources_.commit_host_victims(program, *victims, decision);
-            scheduler_.capacity_released();
+            if (victims && !victims->empty()) {
+                resources_.commit_host_victims(program, *victims, decision);
+                scheduler_.capacity_released();
+            }
+            // Flash-Next's next endpoint is a rolling working-set write, not a new one-off
+            // prefix. Keep the ordinary marginal-gain admission first; on refusal a proven,
+            // actively reused dialogue can replace older inactive history without sacrificing
+            // its own TurnClosure recovery point or any in-flight reader.
+            if (need->host_bytes > free() && request->admitted_begin &&
+                request->admitted_begin->reused_prompt_tokens &&
+                resources_.reclaim_rolling_host(program, request->continuation_owner, need->host_bytes)) {
+                scheduler_.capacity_released();
+            }
         }
     }
 
@@ -2002,6 +2012,19 @@ private:
                 resources_.reclaim(*instance_.program, capture->shortage, {}, decision->reclaim);
             if (progress == ReclaimProgress::Transferring) { return false; }
             if (progress == ReclaimProgress::Changed) { continue; }
+            if constexpr (requires { instance_.program->capture_is_rolling_tail(*request->sequence); }) {
+                // A tool-call endpoint may not match the next request's canonical serialization.
+                // Keep the latest private prompt checkpoint as the stable rolling fallback too.
+                if (capture->host_bytes && !capture->shortage.main_kv_pages &&
+                    !capture->shortage.backend_kv_pages && request->admitted_begin &&
+                    request->admitted_begin->reused_prompt_tokens &&
+                    instance_.program->capture_is_rolling_tail(*request->sequence) &&
+                    resources_.reclaim_rolling_host(*instance_.program, request->continuation_owner,
+                                                    capture->host_bytes)) {
+                    scheduler_.capacity_released();
+                    continue;
+                }
+            }
             instance_.program->skip_capture(*request->sequence);
             decision.reset();
         }

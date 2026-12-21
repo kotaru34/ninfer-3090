@@ -3247,6 +3247,50 @@ void test_agent_loop_endpoint_evicts_stored_history() {
             "an endpoint recovering 1,030 tokens erased 1,800 tokens the store could not restore");
 }
 
+// A saturated tier must not strand a proven live dialogue at the same frontier for a whole
+// agent loop. The fallback can replace older inactive history even when the marginal suffix
+// is too small to win normal admission, but must protect both lanes and queued readers.
+void test_rolling_working_set_progress_at_saturation() {
+    Fixture f(100, 1'000'000);
+    std::vector<Handle> cold;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        const auto h = f.program.add(run(10'000 + i * 1'000, 900),
+                                     {f.program.host_block(20)}, Role::Continuation);
+        cold.push_back(h);
+        f.cache.adopt_restored(f.program, {&h, 1}, std::nullopt);
+    }
+    const auto waiting = f.program.add(run(50'000, 900), {f.program.host_block(20)}, Role::Continuation);
+    f.publish(waiting);
+    const Base queued{.tokens = run(50'000, 901)};
+    f.cache.retain_source(f.program, 42, f.source(queued, waiting));
+    const auto other = f.program.add(run(60'000, 120), {f.program.host_block(10)}, Role::InputReplay);
+    const auto other_owner = f.publish(other);
+    require(f.begin(Base{.tokens = run(60'000, 121)}, other, {&other, 1}) == other_owner,
+            "fixture: second lane did not adopt its recovery point");
+    const auto anchor = f.program.add(run(1, 120), {f.program.host_block(10)}, Role::InputReplay);
+    const auto owner = f.publish(anchor);
+    const Base turn{.tokens = run(1, 121)};
+    require(f.begin(turn, anchor, {&anchor, 1}) == owner && f.cache.retention(owner).reused,
+            "fixture: rolling dialogue did not adopt its recovery point");
+    const auto admission = f.cache.capture_admission(f.program, owner, turn, 121);
+    auto decision = f.cache.begin_reclaim(f.program, admission);
+    require(!f.cache.host_victims(f.program, 40, std::nullopt, {}, {}, admission, &decision),
+            "fixture: ordinary marginal admission did not refuse");
+    require(!f.cache.reclaim_rolling_host(f.program, owner, 70) &&
+                std::all_of(cold.begin(), cold.end(), [&](Handle h) { return f.program.valid_checkpoint(h); }),
+            "unsatisfiable rolling placement discarded history");
+    require(f.cache.reclaim_rolling_host(f.program, owner, 40),
+            "proven rolling continuation could not make progress in saturated host");
+    require(std::count_if(cold.begin(), cold.end(), [&](Handle h) { return !f.program.valid_checkpoint(h); }) == 2 &&
+                f.program.valid_checkpoint(anchor) && f.program.valid_checkpoint(other) &&
+                f.program.valid_checkpoint(waiting) && f.cache.source_revocations(42) == 0,
+            "rolling placement erased active or queued history, or over-reclaimed");
+    const auto fresh = f.begin(Base{.tokens = run(90'000, 1)});
+    require(!f.cache.reclaim_rolling_host(f.program, fresh, 50),
+            "a one-off request acquired rolling continuation's reclaim rights");
+    f.cache.release_source(f.program, 42);
+}
+
 // A store read slower than the prefill it replaces is no discount: the loss stays the recompute.
 void test_slow_store_read_is_not_a_discount() {
     Fixture f(48, 1); // 1 ns per token: 100 tokens prefill far faster than a 5 ms read
@@ -3752,6 +3796,7 @@ int main() {
         test_failed_demotion_reports_prior_host_release();
         test_stored_continuation_is_priced_as_a_disk_restore();
         test_agent_loop_endpoint_evicts_stored_history();
+        test_rolling_working_set_progress_at_saturation();
         test_slow_store_read_is_not_a_discount();
         test_release_offers_live_continuations_before_their_points_go();
         test_release_of_a_shallower_point_is_not_offered();
