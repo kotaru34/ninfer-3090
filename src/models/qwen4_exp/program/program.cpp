@@ -3353,6 +3353,21 @@ public:
                (L().capture_pending || (L().permit && group.frontier <= L().permit_frontier));
     }
 
+    bool capture_is_rolling_tail(SequenceHandle sequence) {
+        require_sequence(sequence);
+        if (!cache_ || !L().base || !L().base->reuse || L().next_capture >= L().captures.size() ||
+            L().next_capture + 1 != L().captures.size()) {
+            return false;
+        }
+        const auto& group = L().captures[L().next_capture];
+        return L().prompt_tokens - group.frontier <= kEndpointReserveTokens &&
+               !group.roles.empty() &&
+               std::all_of(group.roles.begin(), group.roles.end(), [](runtime::CheckpointRole role) {
+                   return role == runtime::CheckpointRole::InputReplay ||
+                          role == runtime::CheckpointRole::LongAnchor;
+               });
+    }
+
     // Reserves the Host slabs of the next capture group the reserved unit reaches (the Qwen3.5
     // Program's prepare_capture): the pages past the lane's mirror and a state image; for the
     // prompt's last group also an endpoint's image and the pages from the group to up to
@@ -8139,6 +8154,9 @@ bool Program::reclaim_capture_reservation(runtime::ContextResourceUsage shortage
 }
 bool Program::start_capture(SequenceHandle sequence) { return impl_->start_capture(sequence); }
 bool Program::capture_is_input(SequenceHandle sequence) const { return impl_->capture_is_input(sequence); }
+bool Program::capture_is_rolling_tail(SequenceHandle sequence) const {
+    return impl_->capture_is_rolling_tail(sequence);
+}
 std::optional<CapturePreparation> Program::prepare_capture(SequenceHandle sequence) {
     return impl_->prepare_capture(sequence);
 }

@@ -888,6 +888,9 @@ public:
     }
     [[nodiscard]] bool start_capture(SequenceHandle sequence);
     [[nodiscard]] bool capture_is_input(SequenceHandle sequence) const;
+    // The final private prompt checkpoint is the rolling stable fallback when a tool call's
+    // generated endpoint does not match the next request's serialized prefix.
+    [[nodiscard]] bool capture_is_rolling_tail(SequenceHandle sequence) const;
     [[nodiscard]] std::optional<CapturePreparation> prepare_capture(SequenceHandle sequence);
     void skip_capture(SequenceHandle sequence);
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle> allowed,
