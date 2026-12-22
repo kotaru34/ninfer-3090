@@ -146,7 +146,7 @@ public:
                     const auto point =
                         std::find_if(owner.points.begin(), owner.points.end(),
                                      [&](const auto& p) { return p.handle == handle; });
-                    if (point == owner.points.end()) { continue; }
+                    if (point == owner.points.end() || (owner.invalidated && own_resume != owner.token)) { continue; }
                     const auto& advice = base.context_cache();
                     const bool take =
                         own_resume
@@ -396,6 +396,7 @@ public:
         owner->last_used          = std::chrono::steady_clock::now();
         owner->active            = true;
         owner->publication_order = publication_order;
+        if (base.context_cache().session_key) { owner->lineage_session = base.context_cache().session_key; }
         replace_points(program, *owner, carried);
         prune(program);
         balance_reused(program);
@@ -498,6 +499,7 @@ public:
                 std::uint64_t publication_order) {
         auto* owner = find_owner(token);
         if (!owner) { return; }
+        if (owner->invalidated) { abandon(program, token); return; }
         owner->last_used          = std::chrono::steady_clock::now();
         owner->active            = false;
         owner->publication_order = publication_order;
@@ -520,6 +522,34 @@ public:
         }
         prune(program);
         balance_reused(program);
+    }
+
+    // Mark even active/old superseded branches; do not touch in-flight Native leases.
+    void invalidate_session(const SessionKey& key) {
+        for (auto& owner : owners_) {
+            if (owner.session == key || owner.lineage_session == key) {
+                invalidation_pending_ = true;
+                owner.invalidated = true;
+                owner.superseded = true;
+                owner.session.reset();
+            }
+        }
+    }
+
+    std::size_t purge_invalidated(Program& program) {
+        if (!invalidation_pending_) { return 0; }
+        std::vector<OwnerToken> obsolete;
+        for (const auto& owner : owners_) {
+            if (!owner.invalidated || owner.active) { continue; }
+            const bool leased = std::any_of(owner.points.begin(), owner.points.end(), [&](const auto& p) {
+                return program.valid_checkpoint(p.handle) && program.checkpoint_metadata(p.handle).leased;
+            });
+            if (!leased) { obsolete.push_back(owner.token); }
+        }
+        for (auto token : obsolete) { abandon(program, token); }
+        invalidation_pending_ = std::any_of(owners_.begin(), owners_.end(),
+                                           [](const auto& owner) { return owner.invalidated; });
+        return obsolete.size();
     }
 
     void abandon(Program& program, OwnerToken token) {
@@ -1171,7 +1201,7 @@ public:
             session.reset();
         }
         const OwnerToken token = ++ordinal_;
-        owners_.push_back({.token = token, .retained_at = ++clock_, .session = session});
+        owners_.push_back({.token = token, .retained_at = ++clock_, .lineage_session = session, .session = session});
         auto& owner = owners_.back();
         for (const auto handle : restored) {
             if (!program.valid_checkpoint(handle)) { continue; }
@@ -1381,6 +1411,8 @@ private:
         // A later request rewrote this dialogue below every point and continues as a new
         // owner. Its points stay usable (a retry of the old branch revives it) but go first.
         bool superseded = false;
+        bool invalidated = false;
+        std::optional<SessionKey> lineage_session;
         std::optional<SessionKey> session;
         std::vector<Point> points;
         std::chrono::steady_clock::time_point last_used = std::chrono::steady_clock::now();
@@ -1421,7 +1453,7 @@ private:
         Owner* best               = nullptr;
         std::uint32_t best_shared = 0;
         for (auto& owner : owners_) {
-            if (owner.active || owner.token == choice.owner ||
+            if (owner.active || owner.invalidated || owner.token == choice.owner ||
                 owner.publication_order > publication_order ||
                 (owner.session && advice.session_key && *owner.session != *advice.session_key)) {
                 continue;
@@ -2811,6 +2843,7 @@ private:
     // Optional writes of unproven checkpoints decided so far (begin_reclaim): the clock an
     // unproven entry ages by (unproven_claim).
     std::uint64_t unproven_turnovers_ = 0;
+    bool invalidation_pending_ = false;
     std::vector<Owner> owners_;
     std::vector<Shared> shared_;
     std::vector<WaitingSource> waiting_;

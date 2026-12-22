@@ -22,6 +22,8 @@
 namespace ninfer::serve {
 namespace {
 
+void fail_residency(httplib::Response&, int, std::string, std::string);
+
 void write_exception(httplib::Response& res, const std::exception& ex) {
     ApiError error;
     error.status  = 500;
@@ -60,6 +62,7 @@ const char* endpoint_name(std::string_view path) noexcept {
     if (path == "/v1/messages") { return "anthropic_messages"; }
     if (path == "/v1/messages/count_tokens") { return "anthropic_count_tokens"; }
     if (path == "/v1/load") { return "load"; }
+    if (path == "/v1/context-cache/invalidate") { return "context_cache_invalidate"; }
     if (path == "/slots") { return "slots"; }
     return "http_route";
 }
@@ -544,6 +547,29 @@ void HttpServer::register_routes() {
                  [this](const httplib::Request& req, httplib::Response& res) {
                      handle_model_suspend(req, res);
                  });
+    server_.Get("/v1/context-cache/capabilities", [this](const httplib::Request&, httplib::Response& res) {
+        const auto& store = service_->engine_options().context_store;
+        res.set_content(nlohmann::json{{"implementation", "ninfer"},
+            {"session_invalidation", (!store.remote && store.peers.empty()) ? 1 : 0}}.dump(), "application/json");
+    });
+    server_.Post("/v1/context-cache/invalidate", [this](const httplib::Request& req, httplib::Response& res) {
+        try {
+            const auto body = nlohmann::json::parse(req.body);
+            if (!body.is_object() || body.size() != 1 || !body.contains("prompt_cache_key") ||
+                !body.at("prompt_cache_key").is_string()) {
+                throw std::invalid_argument("expected one prompt_cache_key string");
+            }
+            const auto key = body.at("prompt_cache_key").get<std::string>();
+            const auto removed = service_->invalidate_cache_session(key);
+            res.set_content(nlohmann::json{{"invalidated", true}, {"durable_images_removed", removed}}.dump(), "application/json");
+        } catch (const nlohmann::json::exception&) {
+            fail_residency(res, 400, "invalid_request", "invalid cache session request");
+        } catch (const std::invalid_argument& error) {
+            fail_residency(res, 400, "invalid_request", error.what());
+        } catch (const std::exception& error) {
+            fail_residency(res, 503, "cache_invalidation_unavailable", error.what());
+        }
+    });
     server_.Post("/v1/context-store/flush", [this](const httplib::Request& req, httplib::Response& res) {
         handle_context_store_flush(req, res);
     });

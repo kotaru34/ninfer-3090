@@ -605,6 +605,7 @@ public:
     std::deque<PendingWrite> pending_writes;
     bool writer_active = false;
     std::string active_write_id; // the write in progress, while writer_active
+    std::string active_write_session;
     std::mutex store_flush_mutex; // one Engine::flush_context_store at a time
     // Set by a flush for the moment between its final check and its count of unsaved sessions:
     // an idle or shared-prefix write offered then is refused, so its session counts as unsaved;
@@ -613,6 +614,32 @@ public:
     // writer_mutex.
     bool store_writes_closed      = false;
     bool store_write_during_close = false;
+
+    std::size_t invalidate_cache_session(std::string_view key) {
+        if (key.empty() || key.size() > kMaximumContextCacheSessionKeyBytes) {
+            throw std::invalid_argument("invalid context cache session key");
+        }
+        // This deployment uses a local store. Remote/peer invalidation needs a distributed
+        // tombstone protocol; do not give a false acknowledgement of durable deletion.
+        if (options.context_store.remote || !options.context_store.peers.empty()) {
+            throw std::invalid_argument("session invalidation requires a local context store");
+        }
+        bool supported = false;
+        with_generation([&](auto& generation) {
+            generation.invalidate_cache_session(key);
+            supported = true;
+        });
+        if (!supported) { throw std::invalid_argument("session invalidation not supported by this engine"); }
+        if (!store) { return 0; }
+        {
+            std::unique_lock lock(writer_mutex);
+            std::erase_if(pending_writes, [&](const auto& item) { return item.image.session_key == key; });
+            if (!writer_cv.wait_for(lock, std::chrono::seconds(30), [&] { return active_write_session != key; })) {
+                throw std::runtime_error("session write is still being retired; retry invalidation");
+            }
+        }
+        return store->erase_session(store_binding, key);
+    }
 
     // Engine::flush_context_store. One flush at a time: each turns the core's flush on and off.
     ContextStoreFlushReport flush_store(std::chrono::milliseconds budget) {
@@ -963,6 +990,7 @@ private:
         description.shared  = shared;
         description.binding = store_binding;
         description.tokens  = image.tokens;
+        description.session_key = image.session_key;
         description.checkpoints.reserve(image.keys.size());
         for (const auto& key : image.keys) {
             description.checkpoints.push_back(runtime::ContextStore::CheckpointKey{
@@ -1176,6 +1204,7 @@ private:
                 pending_writes.pop_front();
                 writer_active   = true;
                 active_write_id = write.id;
+                active_write_session = write.image.session_key;
             }
             ContextStoreWriteEvent event;
             event.id           = write.id;
@@ -1191,6 +1220,7 @@ private:
                 std::scoped_lock lock(writer_mutex);
                 writer_active = false;
                 active_write_id.clear();
+                active_write_session.clear();
                 // The continuation was counted as stored when it was queued; have it written
                 // again. The id goes with the failure, so the core retries exactly this image
                 // whatever it concluded about it meanwhile.
@@ -1200,6 +1230,7 @@ private:
                 }
                 keep_export_buffer_locked(write.image.bytes);
             }
+            writer_cv.notify_all();
             event.seconds =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
             notify(event);
@@ -1543,6 +1574,11 @@ bool Engine::is_available() const {
             }
         },
         impl_->core);
+}
+
+std::size_t Engine::invalidate_cache_session(std::string_view key) {
+    if (!impl_) { throw std::logic_error("Engine is moved from"); }
+    return impl_->invalidate_cache_session(key);
 }
 
 ContextStoreFlushReport Engine::flush_context_store(std::chrono::milliseconds budget) {

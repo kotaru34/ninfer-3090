@@ -436,7 +436,9 @@ CheckpointImage Program::export_checkpoints(std::span<const CheckpointHandle> po
                                             const std::optional<PreparedSessionKey>& session,
                                             std::string_view binding,
                                             std::vector<std::uint8_t> buffer) const {
-    return impl_->export_checkpoints(points, session, binding, std::move(buffer));
+    auto image = impl_->export_checkpoints(points, session, binding, std::move(buffer));
+    if (session) { image.session_key = session->view(); }
+    return image;
 }
 
 std::size_t Program::checkpoint_image_host_bytes(std::span<const std::uint8_t> image,

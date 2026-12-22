@@ -328,3 +328,25 @@ it only pays once the working set exceeds the RAM tier, which was not measured, 
 scratch file beside the model (capped at half the volume's free space). Revisit with a hit-rate run.
 Not built: retrying a failed frame write (a frame whose write failed stays in RAM until its slab is freed).
 The cache is per lane at two lanes (PR 16 in [the plan](flash-next-plan.md#pr-16-two-lanes)): handles, mirror, reservations and captures per lane, one Host pool.
+
+### Client-managed lifecycle
+
+OWUI uses an opaque per-chat `prompt_cache_key` for every main generation and tool
+follow-up. The local backend advertises the feature through
+`GET /v1/context-cache/capabilities`; the normal serve authentication policy
+also applies to `POST /v1/context-cache/invalidate` with
+`{"prompt_cache_key":"owui-cache-..."}`. Retire a key only when the client will
+never use that key again. A new history revision receives a new key.
+
+Invalidation retires that lineage's inactive and superseded private checkpoints,
+cancels its active/queued requests, fences late submissions for 24 hours, and
+removes its queued/in-flight and completed local durable writes. Native points
+held by another reader are released when the reader lets go. Public/shared
+prefixes are independent of one chat; the managed Chat Completions path does not
+publish automatic structural shared-prefix markers. Local durable manifests
+with a named session use format 3, while anonymous/shared images continue
+using format 2; v1/v2 images are readable but lack the session metadata needed
+for addressable deletion and expire normally. A rollback to a pre-v3 binary
+can discard v3 disposable cache images. Remote and peer stores deliberately
+do not advertise this endpoint as supported (distributed tombstones are not
+implemented). The local endpoint is idempotent and a retry is safe.

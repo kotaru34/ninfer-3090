@@ -40,7 +40,8 @@ namespace fs = std::filesystem;
 constexpr char kManifestMagic[8]     = {'N', 'C', 'T', 'X', 'S', 'T', 'O', '1'};
 // Version 2 adds the shared flag after the creation time. Version 1 manifests (written before it)
 // are still read, as not shared, so an upgrade does not discard a store's conversations.
-constexpr std::uint32_t kManifestVersion = 2;
+// Version 3 adds the optional private session key. Older images remain readable.
+constexpr std::uint32_t kManifestVersion = 3;
 // A manifest names at most this many chunks and checkpoints; larger counts mean a corrupt file, not
 // a big session (a 1M-token session at 32 MiB chunks is a few thousand chunks).
 constexpr std::uint32_t kMaximumChunksPerImage = 1U << 20U;
@@ -854,7 +855,7 @@ bool ContextStore::parse_manifest(std::span<const std::uint8_t> data, Entry& ent
         reader.bytes(magic, sizeof(magic));
         if (std::memcmp(magic, kManifestMagic, sizeof(magic)) != 0) { return false; }
         const auto version = reader.pod<std::uint32_t>();
-        if (version != 1 && version != kManifestVersion) { return false; }
+        if (version < 1 || version > kManifestVersion) { return false; }
         Info& info       = entry.info;
         info.id          = reader.string(64);
         info.binding     = reader.string(1U << 16U);
@@ -862,6 +863,7 @@ bool ContextStore::parse_manifest(std::span<const std::uint8_t> data, Entry& ent
         info.image_bytes = reader.pod<std::uint64_t>();
         info.created_ms  = reader.pod<std::int64_t>();
         info.shared      = version >= 2 && reader.pod<std::uint8_t>() != 0;
+        if (version >= 3) { info.session_key = reader.string(256); }
         const auto checkpoint_count = reader.pod<std::uint32_t>();
         if (checkpoint_count > kMaximumCheckpoints) { return false; }
         info.checkpoints.resize(checkpoint_count);
@@ -1252,6 +1254,9 @@ ContextStore::PutResult ContextStore::put(const Description& description,
                                           std::span<const std::uint8_t> image,
                                           std::span<const Region> regions) {
     if (!valid_id(description.id)) { throw std::invalid_argument("context store id is invalid"); }
+    if (description.session_key.size() > 256 || (description.shared && !description.session_key.empty())) {
+        throw std::invalid_argument("invalid context store session key");
+    }
     if (description.checkpoints.size() > kMaximumCheckpoints) {
         throw std::invalid_argument("too many checkpoint keys");
     }
@@ -1356,13 +1361,14 @@ ContextStore::PutResult ContextStore::put(const Description& description,
         Writer manifest;
         const std::int64_t now = now_ms();
         manifest.bytes(kManifestMagic, sizeof(kManifestMagic));
-        manifest.pod(kManifestVersion);
+        manifest.pod(description.session_key.empty() ? std::uint32_t{2} : kManifestVersion);
         manifest.string(description.id);
         manifest.string(description.binding);
         manifest.pod<std::uint32_t>(description.tokens);
         manifest.pod<std::uint64_t>(image.size());
         manifest.pod<std::int64_t>(now);
         manifest.pod<std::uint8_t>(description.shared ? 1 : 0);
+        if (!description.session_key.empty()) { manifest.string(description.session_key); }
         manifest.pod<std::uint32_t>(static_cast<std::uint32_t>(description.checkpoints.size()));
         for (const CheckpointKey& key : description.checkpoints) {
             manifest.pod(key.frontier);
@@ -1414,7 +1420,8 @@ ContextStore::PutResult ContextStore::put(const Description& description,
                           .created_ms   = now,
                           .last_used_ms = now,
                           .checkpoints  = description.checkpoints,
-                          .shared       = description.shared};
+                          .shared       = description.shared,
+                          .session_key  = description.session_key};
         entry.manifest_bytes = manifest.out.size();
         entry.chunks         = std::move(all_chunks);
 
@@ -1461,8 +1468,17 @@ ContextStore::PutResult ContextStore::put(const Description& description,
         if (!description.prefix_digests.empty()) {
             for (auto& [other_id, other] : entries_) {
                 if (other_id == description.id || other.info.binding != description.binding ||
-                    description.shared || other.info.tokens > description.tokens ||
-                    other.info.checkpoints.empty()) {
+                    description.shared) {
+                    continue;
+                }
+                if (!other.info.shared && !description.session_key.empty() &&
+                    other.info.session_key == description.session_key) {
+                    superseded.push_back({other_id, other.info.created_ms});
+                    continue;
+                }
+                if (other.info.tokens > description.tokens || other.info.checkpoints.empty() ||
+                    (!other.info.shared && !other.info.session_key.empty() &&
+                     other.info.session_key != description.session_key)) {
                     continue;
                 }
                 const CheckpointKey& endpoint = other.info.checkpoints.front();
@@ -1870,6 +1886,20 @@ bool ContextStore::erase(const std::string& id) {
     if (entries_.find(id) == entries_.end()) { return false; }
     remove_entry_locked(id, false);
     return true;
+}
+
+std::size_t ContextStore::erase_session(std::string_view binding, std::string_view key) {
+    if (key.empty()) { throw std::invalid_argument("empty context store session key"); }
+    std::scoped_lock io(io_mutex_);
+    std::scoped_lock lock(mutex_);
+    std::vector<std::string> victims;
+    for (const auto& [id, entry] : entries_) {
+        if (!entry.info.shared && entry.info.binding == binding && entry.info.session_key == key) {
+            victims.push_back(id);
+        }
+    }
+    for (const auto& id : victims) { remove_entry_locked(id, false); }
+    return victims.size();
 }
 
 void ContextStore::touch(const std::string& id) {

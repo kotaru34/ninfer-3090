@@ -152,6 +152,7 @@ struct RequestRecord {
                   Clock::time_point limit, Clock::time_point submit_time)
         : generation_range(nvtx::Name::Generate, nvtx::Category::Runtime, request_identity),
           id(request_identity), publication_order(publication_sequence), prompt(std::move(input)),
+          cache_session(prompt.context_cache.session_key),
           output(std::move(output_session)), prompt_summary(std::move(summary)),
           prepare_seconds(frontend_seconds), options(std::move(request_options)),
           consumer_mode(output_consumer), observation(std::move(observation)), deadline(limit),
@@ -189,6 +190,7 @@ struct RequestRecord {
     const std::uint64_t id;
     const std::uint64_t publication_order;
     PreparedPrompt prompt;
+    const std::optional<typename ModelContract::CacheSessionKey> cache_session;
     OutputSession output;
     PromptSummary prompt_summary;
     double prepare_seconds = 0.0;

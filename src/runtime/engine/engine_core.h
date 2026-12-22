@@ -389,6 +389,10 @@ public:
                 throw RequestError(RequestErrorKind::Unavailable,
                                    "inference engine is unavailable");
             }
+            if (request->cache_session && invalidated_sessions_.contains(std::string(request->cache_session->view()))) {
+                --outstanding_;
+                throw RequestError(RequestErrorKind::Unavailable, "chat cache session was invalidated");
+            }
             pending_.push_back(request);
         }
         request_admission_check();
@@ -694,6 +698,41 @@ public:
             }
         }
         return unsaved;
+    }
+
+    // A key is retired, never reused by the client. Serialize with the worker and queue;
+    // terminal publication cannot resurrect a retired session, including a request in prepare.
+    void invalidate_cache_session(std::string_view session) {
+        typename ModelContract::CacheSessionKey key{};
+        key.size = static_cast<std::uint16_t>(session.size());
+        std::copy(session.begin(), session.end(), key.bytes.begin());
+        std::scoped_lock execution(execution_mutex_);
+        {
+            std::scoped_lock queue(queue_mutex_);
+            // The bounded lifetime exceeds the normal maximum request and retry window.
+            const auto now = Clock::now();
+            std::erase_if(invalidated_sessions_, [&](const auto& item) { return item.second <= now; });
+            invalidated_sessions_[std::string(session)] = now + std::chrono::hours(24);
+            const auto cancel = [&](const auto& request) {
+                if (request && request->cache_session == key) {
+                    request->cancelled.store(true, std::memory_order_release);
+                }
+            };
+            for (const auto& request : pending_) { cancel(request); }
+            for (const auto& request : slots_) { cancel(request); }
+            for (const auto& request : paused_) { cancel(request); }
+            if (materializing_) { cancel(materializing_->request); }
+        }
+        resources_.invalidate_session(key);
+        if (!suspended_.load(std::memory_order_acquire) && !instance_.program->has_context_transaction()) {
+            device_.bind_to_current_thread();
+            if (resources_.purge_invalidated(*instance_.program)) {
+                scheduler_.capacity_released();
+                publish_runtime_stats();
+            }
+        }
+        request_admission_check();
+        queue_cv_.notify_all();
     }
 
     // Shared prefixes the Engine counts as held by the store (shared_stored_), for tests and
@@ -4606,6 +4645,13 @@ private:
             shared_stored_.emplace_back(imported.points.front(), bytes);
             return true;
         }
+        if (imported.session) {
+            std::scoped_lock lock(queue_mutex_);
+            if (invalidated_sessions_.contains(std::string(imported.session->view()))) {
+                for (auto point : imported.points) { (void)program.release_checkpoint(point); }
+                return false;
+            }
+        }
         const auto token = resources_.adopt_restored(program, imported.points, imported.session);
         if (!token) { return false; }
         mark(token).last_used = Clock::now();
@@ -5508,6 +5554,10 @@ private:
                 auto boundary = begin_host_phase();
                 (void)expire_pending_requests();
                 executed = progress_context_transaction(boundary);
+                if (!instance_.program->has_context_transaction() &&
+                    resources_.purge_invalidated(*instance_.program)) {
+                    scheduler_.capacity_released();
+                }
                 process_hydrations();
                 process_sibling_waits();
                 if (!instance_.program->has_context_transaction()) {
@@ -5828,6 +5878,7 @@ private:
     mutable std::mutex stats_mutex_;
     std::condition_variable queue_cv_;
     std::deque<std::shared_ptr<Request>> pending_;
+    std::unordered_map<std::string, Clock::time_point> invalidated_sessions_; // queue_mutex_
     std::size_t outstanding_              = 0;
     std::uint64_t next_request_id_        = 1;
     std::uint64_t next_publication_order_ = 1;

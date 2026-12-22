@@ -198,6 +198,7 @@ public:
     // sleeper and /suspend leave the model resident; a suspended model is resumed first, since
     // only a running worker writes the sessions.
     virtual ninfer::ContextStoreFlushReport flush_context_store(std::chrono::milliseconds budget);
+    virtual std::size_t invalidate_cache_session(std::string_view key) { return engine_->invalidate_cache_session(key); }
 
     // Requests currently holding ingress capacity (max_concurrency + max_pending_requests).
     [[nodiscard]] virtual std::size_t admitted_requests() const;

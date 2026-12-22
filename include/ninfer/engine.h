@@ -158,6 +158,8 @@ public:
     // written one a second between units, as idle writes are. Throws std::invalid_argument
     // without a context store.
     ContextStoreFlushReport flush_context_store(std::chrono::milliseconds budget);
+    // Retire one client-managed cache key. Returns the number of local durable images removed.
+    std::size_t invalidate_cache_session(std::string_view key);
 
     void reset_memory_peaks() noexcept;
 

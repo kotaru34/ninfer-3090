@@ -3367,6 +3367,25 @@ void test_named_session_rewrite_retires_old_branch() {
             "rewrite invalidated another chat");
 }
 
+void test_named_session_invalidation() {
+    Fixture f(128);
+    const auto old = f.program.add(run(10, 100), {f.program.host_block(20)}, Role::Continuation);
+    const auto other = f.program.add(run(300, 100), {f.program.host_block(20)}, Role::Continuation);
+    f.publish(old, 1);
+    f.publish(other, 2);
+    Base current{.tokens = run(600, 100), .advice = {.session_key = 1}};
+    const auto active = f.begin(current);
+    const auto newest = f.program.add(current.tokens, {f.program.host_block(20)}, Role::Continuation);
+    f.cache.publish(f.program, active, newest);
+    f.cache.invalidate_session(1);
+    f.cache.purge_invalidated(f.program);
+    require(!f.program.valid_checkpoint(old), "deleted chat history retained");
+    require(f.program.valid_checkpoint(newest), "active checkpoint released prematurely");
+    f.cache.finish(f.program, active, current, f.next_order);
+    require(!f.program.valid_checkpoint(newest), "deleted active chat republished");
+    require(f.program.valid_checkpoint(other), "unrelated chat invalidated");
+}
+
 // A store read slower than the prefill it replaces is no discount: the loss stays the recompute.
 void test_slow_store_read_is_not_a_discount() {
     Fixture f(48, 1); // 1 ns per token: 100 tokens prefill far faster than a 5 ms read
@@ -3875,6 +3894,7 @@ int main() {
         test_rolling_working_set_progress_at_saturation();
         test_rolling_fresh_and_hot_history();
         test_rolling_agent_loop_and_idle_expiry();
+        test_named_session_invalidation();
         test_named_session_rewrite_retires_old_branch();
         test_slow_store_read_is_not_a_discount();
         test_release_offers_live_continuations_before_their_points_go();

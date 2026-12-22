@@ -96,6 +96,33 @@ std::vector<fs::path> chunk_files(const fs::path& directory) {
     return files;
 }
 
+void test_session_invalidation_survives_restart() {
+    TempDirectory tmp;
+    const auto bytes = pseudo_random(2048, 41);
+    {
+        ContextStore store(options_for(tmp.path()));
+        auto first = describe("aa"); first.session_key = "owui-chat-1";
+        auto second = describe("ab"); second.session_key = "owui-chat-2";
+        auto shared = describe("ac"); shared.shared = true;
+        store.put(first, bytes, {});
+        store.put(second, bytes, {});
+        store.put(shared, bytes, {});
+    }
+    {
+        ContextStore store(options_for(tmp.path()));
+        check(store.find("aa")->session_key == "owui-chat-1", "session metadata lost on restart");
+        check(store.erase_session("model-a", "owui-chat-1") == 1, "wrong named image count");
+        check(!store.find("aa") && store.find("ab") && store.find("ac"), "unrelated image erased");
+        check(store.erase_session("model-a", "owui-chat-1") == 0, "invalidation not idempotent");
+        auto fresh = describe("ad"); fresh.session_key = "owui-chat-2";
+        auto prefix = std::vector<std::array<std::uint64_t, 2>>(101, {0, 0});
+        fresh.prefix_digests = prefix;
+        store.put(fresh, bytes, {});
+        check(!store.find("ab") && store.find("ad") && store.find("ac"),
+              "rewritten named durable image not superseded");
+    }
+}
+
 void test_hash() {
     // XXH64 of the empty input with seed 0 is a published constant.
     check(ContextStore::hash({})[0] == 0xef46db3751d8e999ULL, "xxh64 of empty input");
@@ -3977,6 +4004,7 @@ int main() {
     test_chunks_of_both_forms_share_a_store();
     test_remote_holds_compressed_objects_and_other_forms_interoperate();
     test_hash();
+    test_session_invalidation_survives_restart();
     test_image_id();
     test_load_into_a_reused_buffer();
     test_round_trip();

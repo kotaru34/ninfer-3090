@@ -265,6 +265,12 @@ int test_prompt_cache_key_grants_long_anchor() {
                       parse(keyed).cache_hints.session_key == "pi-session-1",
                       "a Chat prompt_cache_key grants a long anchor at the end of the prompt");
 
+    Json managed = base_request();
+    managed["prompt_cache_key"] = "owui-cache-1234";
+    failures += check(parse(managed).generation.private_cache_boundary_at_prompt_end &&
+                          !parse(managed).cache_hints.allow_engine_automatic_shared_prefixes,
+                      "managed chat retains private rolling tail without automatic shared history");
+
     Json null_key              = base_request();
     null_key["prompt_cache_key"] = nullptr;
     failures += check(parse(null_key).generation.private_cache_boundary_at_prompt_end && !parse(null_key).cache_hints.session_key,

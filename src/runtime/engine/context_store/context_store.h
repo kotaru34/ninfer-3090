@@ -138,6 +138,7 @@ public:
         // A prefix many conversations share (a system or tools prompt) rather than one
         // conversation: restored before conversations when not everything fits.
         bool shared = false;
+        std::string session_key;
     };
 
     struct Info {
@@ -153,6 +154,7 @@ public:
         // Bytes load() would download first: the chunks the directory lacks (0 when local).
         std::uint64_t fetch_bytes = 0;
         bool shared = false;
+        std::string session_key;
     };
 
     struct PutResult {
@@ -281,6 +283,7 @@ public:
     using CheckpointVisit = std::function<void(const Info&, const CheckpointKey&)>;
     void for_each_checkpoint(const CheckpointMatch& match, const CheckpointVisit& visit) const;
     bool erase(const std::string& id);
+    std::size_t erase_session(std::string_view binding, std::string_view key);
     void touch(const std::string& id);
 
     // Removes expired images and applies the size limit. Called after each put and at start-up;

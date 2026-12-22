@@ -1012,6 +1012,10 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     if (body.contains("prompt_cache_key") && body.at("prompt_cache_key").is_string() &&
         !body.at("prompt_cache_key").get_ref<const std::string&>().empty()) {
         output.cache_hints.session_key = body.at("prompt_cache_key").get<std::string>();
+        if (output.cache_hints.session_key->starts_with("owui-cache-")) {
+            // A managed chat is private; never publish its automatic history as a public prefix.
+            output.cache_hints.allow_engine_automatic_shared_prefixes = false;
+        }
     }
     return output;
 }

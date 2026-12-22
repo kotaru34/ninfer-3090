@@ -509,6 +509,7 @@ struct CheckpointImage {
     // The deepest point's shortlist digest at every frontier 0..tokens.
     std::vector<std::array<std::uint64_t, 2>> prefix_digests;
     std::uint32_t tokens = 0;
+    std::string session_key;
 };
 
 struct ImportedCheckpoints {
