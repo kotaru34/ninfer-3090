@@ -311,7 +311,8 @@ public:
                       ResolvedRequestOptions options, OutputConsumerMode consumer_mode,
                       GenerationObservationOptions observation,
                       Clock::time_point pending_deadline = {},
-                      std::optional<compaction::SummaryRecord> summary = std::nullopt) {
+                      std::optional<compaction::SummaryRecord> summary = std::nullopt,
+                      std::optional<typename ModelContract::CacheSessionKey> cache_session = std::nullopt) {
         const Clock::time_point submitted = Clock::now();
         if (pending_deadline == Clock::time_point{}) {
             pending_deadline = submitted + pending_timeout_;
@@ -374,7 +375,8 @@ public:
             request = std::make_shared<Request>(request_id, publication_order, std::move(prompt),
                                                 std::move(output), prompt_summary, prepare_seconds,
                                                 std::move(options), consumer_mode,
-                                                std::move(observation), pending_deadline, ready);
+                                                std::move(observation), pending_deadline, ready,
+                                                std::move(cache_session));
             effective_budget         = request->output.thinking_stats().effective_budget;
             request->summary         = std::move(summary);
         } catch (...) {

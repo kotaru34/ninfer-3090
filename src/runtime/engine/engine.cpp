@@ -1497,10 +1497,15 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                 return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
                     impl_, std::move(submission), resolved_sampling));
             } else {
+                // Capture the immutable cache scope while the prepared prompt still owns its
+                // frontend data. EngineCore must retain it even after moving/clearing the prompt.
+                const auto cache_session =
+                    models::qwen3_5::PreparedPromptAccess::view(prompt.impl_->value)
+                        .context_cache.session_key;
                 auto submission =
                     core->submit(std::move(prompt.impl_->value), prompt_summary, prepare_seconds,
                                  std::move(resolved_options), consumer_mode, std::move(observation),
-                                 pending_deadline, prompt.impl_->summary_record);
+                                 pending_deadline, prompt.impl_->summary_record, cache_session);
                 return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
                     impl_, std::move(submission), resolved_sampling));
             }
