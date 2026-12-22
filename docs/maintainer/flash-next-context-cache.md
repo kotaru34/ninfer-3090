@@ -59,79 +59,38 @@ anything else the image does not hold are not written by either path. Gates:
 `ninfer_qwen4_exp_resident_resume_test` / `_mtp_test` (a five-turn conversation against
 `--no-resident-resume`, real artifact).
 
-## Keeping the endpoint when the Host tier is full
+## Keeping the endpoint and canonical tail when the tier is full
 
-The endpoint E is the record a conversation's next turn resumes from. When `finish` skips it, that
-turn resumes from the prompt's own checkpoint and prefills the previous reply again (and, with every
-later skip, more). In the router session of 2026-12-06 (one Qwen4-35B-A3B lane, a 4 GiB Host tier,
-an agent loop at 110-170K tokens) 64 of 151 turns logged `no Host room for this request's endpoint`;
-the following turn re-prefilled about 1,650 tokens on average (prefill 9.18 s against 1.56 s when E
-was kept). Three things caused it:
+The endpoint and the latest canonical input boundary are working-set writes, not
+speculative history. In the 2026-12-22 production trace, 15 consecutive requests
+(131,343–142,743 prompt tokens) restored at exactly 117,140 tokens and skipped their
+new endpoints, despite a 64 GiB combined tier. An optional marginal-gain test
+and the previous proof-dependent fallback could refuse the active dialogue forever.
 
-- **Two captures at the prompt's tail.** A chat prompt's input-replay point is at the end of the last
-  message's content (the typed rewrite's recovery frontier) and the router's private anchor is after
-  that message's closing tokens, 3 tokens later (112,001 and 112,004 of a 112,008-token prompt):
-  two state images, two ~20 ms captures, and the 23-token tail prefill split into three calls.
-- **No room set aside for E.** `prepare_capture` reserved E's slabs only at a group exactly at the
-  prompt's end, which a chat prompt never has (the generation prompt follows the last message).
-- **The admission refused.** At `finish` the Engine evicts for E under the continuation's capture
-  admission. E's recovery gain is counted against the prompt's checkpoint a few tokens below it, so
-  the gain is tiny, and the conversation's own points carry its priority, so none of them may go.
-  In steady state the full tier held exactly one free image per turn: the prompt's capture took it
-  and E was refused, turn after turn.
+The Engine's rolling placement is used for the last private capture group near the
+prompt's end and for every finishable endpoint. It preflights the physical bytes of
+an ordered union of reclaimable records (accounting for shared slabs), evicts only
+if the complete placement is possible, and prioritizes obsolete points of the
+request's own owner before ranked inactive history. Previously reused inactive
+history is eligible; a first request is eligible too. Pinned grafts, queued/binding
+readers and other active owners are never victims. At finish the deepest matching
+private canonical fallback stays, since a tool-call serialization or TurnClosure
+rewrite may not extend the generated endpoint. On genuine capacity or I/O failure
+capture remains best effort and exact identity is still required on restore.
 
-What the Program and Engine do now:
+Each owner retains its latest private long anchor, input replay and endpoint.
+Superseded inactive branches are retired by periodic maintenance rather than
+re-exported; live and scratch-tier inactivity uses the configured
+`--context-store-ttl-hours` (0 disables idle expiry), with a 30-second scan.
+The persistent directory is also maintained when idle. A named session can retire
+its old branch even on completely different system prefixes; client-side chat
+deletion is not visible to a stateless inference API and requires an explicit
+gateway notification. Persistent orphan images age under the store TTL.
 
-- **The tail anchor folds into the input point** (`fold_close_anchors`, `program/endpoint_room.h`):
-  a group whose only role is LongAnchor, less than `kAnchorFoldTokens` (64) tokens above a shallower
-  group whose roles are all private (InputReplay, LongAnchor), adds its role to that group. Any
-  request that matches the anchor's frontier matches the shallower one, so this costs a later resume
-  at most 63 tokens of one prefill call. An input-replay point never moves (at the prompt's end it is
-  the exact hit with logits), nor does a shared prefix (other conversations match it at its frontier).
-- **E's room is set aside at the prompt's last group**, the deepest one within
-  `kEndpointReserveTokens` of the end: its image and the pages from that group to the prompt's end
-  plus up to `kEndpointReserveTokens` generated tokens, from free slabs only. Only a group at the
-  prompt's very end also asks the Engine to evict for E, as before: asking more for a chat prompt's
-  tail capture could only make that capture fail.
-- **E displaces the points it supersedes** (`Program::endpoint_room_victims`, the Engine's
-  `make_endpoint_room`). After the redundant mirror pages and the capture reservations, and before
-  the admission's eviction, the Engine offers the request's continuation owner's points that it may
-  erase (`ResourceManager::erasable`, optional-write rights, so nothing a waiting request holds). The
-  Program picks those E supersedes: valid, unpinned prefixes of the prompt below its end. It picks
-  none when the template closes the turn by rewriting it (`RewriteCheckpointKind::TurnClosure`), since
-  the next turn then does not extend E, and never a point at the prompt's very end, which alone serves
-  an exact repeat of the prompt (a raw prompt's input point). `plan_endpoint_room` releases older
-  turns' points first, shallowest first, and the deepest last (a retry of this prompt resumes from
-  it). It returns the smallest such set that frees enough (a capture group's records share one image,
-  so they go together; mirrored pages free nothing), or nothing when even all of them would not. The
-  log says `released N superseded checkpoint(s) of this conversation (X MiB) for its endpoint`.
-
-Nothing a binding pins is offered (`settle_source` has dropped the binding's leases by `finish`), and
-other conversations' records are still evicted only through the admission. Not addressed: a
-conversation whose prompt captures were all refused has a short mirror, so E needs the KV of the whole
-prompt (1.6-1.7 GB for a 158K-token vision chat in the same session) and is refused by the admission
-while a colder conversation holds the tier. That turn prefilled 135K tokens (about 8 minutes) five
-turns in a row.
-
-For a proven active continuation, optional admission may still refuse both its prompt-tail
-anchor and its endpoint: each new point has no independent demand, its marginal recovery gain is
-small, and a full tier can contain only expensive older history. In a long tool loop this refusal
-repeats even though every request adopts the same private prefix. After ordinary admission/reclaim
-refuses, the engine can place the final private capture group (within the endpoint reserve window)
-or the endpoint using `ResourceManager::reclaim_rolling_host`. This is a working-set write, not
-a grant to arbitrary optional anchors. It needs actual prefix reuse and a proven active owner;
-it uses ranked Host eviction with OptionalWrite rights and excludes the active owners (including
-the requesting dialogue), newer proven holders and pinned prefixes. Queued and binding readers
-remain protected. The normal durable eviction hook is used. It commits only a complete placement,
-and does not bypass token/state identity or erase the TurnClosure recovery point. If no eligible
-space exists it still safely skips the capture. A skipped endpoint can also be incompatible with
-the next tool serialization, so the final private prompt-tail anchor gets the same fallback.
-
-Gates: `ninfer_resource_manager_test` (saturated Host, marginal admission refusal, proven rolling
-placement, two live owners, queued reader, impossible request, and one-off refusal),
-`ninfer_qwen4_exp_endpoint_room_test` (the fold and the victim choice, host only) and
-`ninfer_qwen4_exp_endpoint_room_real_test` (a 40-turn chat through the frontend on a 512 MiB Host
-tier: no endpoint skipped, and at least one kept by releasing superseded points; real artifact).
+Gates: the resource-manager suite exercises saturated rolling placement, aliased
+slabs, two active owners and queued readers, formerly hot history, first requests,
+a 15-step agent loop and idle expiry; the real Flash-Next endpoint-room test checks
+capture under a small Host tier. No numerical state layout or identity changes.
 
 ## Host tier
 
@@ -169,8 +128,9 @@ is what checkpoint images use. Two tiers are built:
      (128 MiB from the RAM ledger, two halves) and writes the file directly, one half's write
      overlapping the next half's gather;
    - a restore gathers the slabs RAM holds from their frames and reads the rest through the bounce
-     halves (8 requests of 4 MiB in flight), one half's reads overlapping the other's copy to the
-     device;
+     halves. A working set that fits the RAM frame budget promotes the missing slabs as clean
+     frames after the initial RAM gather has settled; repeated requests can restore from RAM.
+     Larger scans leave the hot frame set in place;
    - images import through the file and keep what fits in frames (a hydrated session then restores
      from RAM).
    The Engine sees the file's size as the Host capacity (`host_bytes`), so the ResourceManager evicts
@@ -241,7 +201,7 @@ reference count:
 | `start_binding` / `poll_context` | backs the request's extent, pins the source, restores pages and state (skipped when the lane still holds the source: Resident resume), sets `state_tokens = F`, the mirror and the drafter's position (below); a consumed source is released after the restore |
 | prefill | a call stops at the next capture frontier; reaching a mid-prompt one returns `capture_ready`; the prompt-end group is offered at the Begin commit |
 | `prepare_capture` / `start_capture` / `skip_capture` | reserves slabs (the Engine's capture admission evicts for it), at the prompt's last group also E's from free slabs; copies, publishes the checkpoint in the next `poll_context` |
-| `endpoint_need` / `finish` | the endpoint checkpoint E at `state_tokens` (Continuation role). Before `finish` the Engine reads its Host need (`endpoint_need`: pages past the mirror plus a state image, less the slabs the prompt-end capture set aside) and makes room: first by erasing the conversation's own points E supersedes (`endpoint_room_victims`), then by evicting under the continuation's capture admission; `finish` skips E only when both fail. In an agent loop the prompt's recovery frontier is the loop's first assistant turn, so E is the only checkpoint past it: without room every turn prefills the whole loop again |
+| `endpoint_need` / `finish` | the endpoint checkpoint E at `state_tokens` (Continuation role). Before finish the Engine reserves the missing slabs using rolling working-set reclaim, protecting the latest matching private fallback. Only physical capacity, a protected reader/prefix, or a capture failure can prevent the write. |
 | `plan_releases`, `plan_reclaim` | one release action per allowed checkpoint (Host bytes only); no demotion (nothing is on the device) |
 | `physical_usage` | Host capacity, occupancy and peak; one state slot, the lane's KV pages |
 | `checkpoint_recovery_loss`, `checkpoint_recovery_frontier` | Qwen3.5's lineage arithmetic over Flash-Next identities |

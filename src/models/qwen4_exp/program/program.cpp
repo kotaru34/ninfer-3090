@@ -164,10 +164,6 @@ struct BasePlanImpl {
     std::int32_t lora = -1;
     std::vector<CaptureGroup> captures;
     std::uint32_t recovery = 0; // the typed rewrite's recovery frontier (0: none)
-    // The template closes this turn by rewriting it (RewriteCheckpointKind::TurnClosure): the next
-    // turn's prompt does not extend this request's endpoint, so the endpoint never displaces the
-    // prompt's own checkpoints (endpoint_room_victims).
-    bool turn_closure = false;
     // The capture groups' and the typed rewrite's execution frontiers inside the prompt, ascending:
     // prefill calls end there whether or not the cache is on.
     std::vector<std::uint32_t> splits;
@@ -303,7 +299,7 @@ std::atomic<std::uint64_t> g_ngram_flag_verifications{0};
 // Resident resume: bindings that resumed in place, without a restore (Program::process_resident_resumes).
 std::atomic<std::uint64_t> g_resident_resumes{0};
 // The context cache: endpoints skipped for lack of Host room, and endpoints that fitted only once
-// the conversation's superseded points went (Program::process_endpoints_skipped / _endpoint_room_releases).
+// rolling working-set reclaim made room (Program::process_endpoints_skipped / _endpoint_room_releases).
 std::atomic<std::uint64_t> g_endpoints_skipped{0};
 std::atomic<std::uint64_t> g_endpoint_room_releases{0};
 static_assert(kWaitFlagTimeoutNs == ops::offloaded_moe::kHeartbeatTimeoutNs,
@@ -1132,8 +1128,7 @@ public:
         std::vector<std::uint32_t> reserved;
         std::uint32_t reserved_frontier = 0;
         std::vector<std::uint32_t> endpoint; // slabs set aside for the endpoint at finish()
-        // The conversation's superseded points endpoint_room_victims offered for the endpoint (how
-        // many, and the Host bytes they free), for capture_endpoint's log line.
+        // Actual working-set eviction count and released bytes for the endpoint log.
         std::uint32_t endpoint_room_points = 0;
         std::size_t endpoint_room_bytes    = 0;
         std::uint32_t captured          = 0;
@@ -2162,7 +2157,6 @@ public:
         };
         const auto& rewrite = data.identity.rewrite_checkpoint;
         base->recovery      = rewrite ? rewrite->recovery_frontier : 0;
-        base->turn_closure  = rewrite && rewrite->kind == qwen3_5::RewriteCheckpointKind::TurnClosure;
         add(rewrite ? rewrite->recovery_frontier : n, runtime::CheckpointRole::InputReplay);
         for (const auto& opportunity : data.context_cache.opportunities) {
             add(opportunity.frontier, opportunity.kind == PromptCacheMarkerKind::PrivateLongAnchor
@@ -3284,31 +3278,12 @@ public:
                                      .host_bytes = static_cast<std::size_t>(need - reserved) * cache_->slab_bytes()};
     }
 
-    // Program::endpoint_room_victims: of `points` (the request's continuation owner's points the
-    // Engine may erase), those the lane's endpoint supersedes, to erase so `shortage` more Host bytes
-    // come free (plan_endpoint_room's order and minimal set), or none when they cannot free enough.
-    // Superseded: an unpinned prefix of the prompt below its end, when the template replays this
-    // turn verbatim in the next one (not a TurnClosure rewrite), so the next turn resumes from the
-    // endpoint and these points only serve a retry or an edit. A point at the prompt's end stays: it
-    // alone serves an exact repeat of this prompt (a raw prompt's input-replay point).
-    std::vector<CheckpointHandle> endpoint_room_victims(SequenceHandle sequence, std::span<const CheckpointHandle> points,
-                                                        std::size_t shortage) {
-        if (!cache_ || pending_ != 0 || shortage == 0 || !valid(sequence)) { return {}; }
+    // Actual working-set reclaim, recorded only once physical bytes were released.
+    void record_endpoint_reclaim(SequenceHandle sequence, std::size_t points, std::size_t bytes) {
+        if (!valid(sequence)) { return; }
         Lane& lane = lanes_[ContractAccess::lane(sequence)];
-        if (lane.phase != Phase::Finishable || !lane.base || !lane.base->reuse || lane.base->turn_closure) { return {}; }
-        std::vector<EndpointRoomCandidate<CheckpointHandle>> candidates;
-        for (const auto handle : points) {
-            if (!cache_->valid(handle) || cache_->pinned(handle) || !matches(handle, *lane.base)) { continue; }
-            const std::uint32_t frontier = cache_->at(handle).frontier;
-            if (frontier >= lane.prompt_tokens) { continue; }
-            candidates.push_back({.handle = handle, .frontier = frontier});
-        }
-        auto out = plan_endpoint_room(std::move(candidates), shortage, [this](std::span<const CheckpointHandle> set) {
-            return cache_->released_bytes(set);
-        });
-        lane.endpoint_room_points = static_cast<std::uint32_t>(out.size());
-        lane.endpoint_room_bytes  = out.empty() ? 0 : cache_->released_bytes(out);
-        return out;
+        lane.endpoint_room_points = static_cast<std::uint32_t>(points);
+        lane.endpoint_room_bytes = bytes;
     }
 
     // The prefill cost of prompt positions [begin, end): its tokens and calls (the wide route's
@@ -3362,7 +3337,7 @@ public:
         const auto& group = L().captures[L().next_capture];
         return L().prompt_tokens - group.frontier <= kEndpointReserveTokens &&
                !group.roles.empty() &&
-               std::all_of(group.roles.begin(), group.roles.end(), [](runtime::CheckpointRole role) {
+               std::any_of(group.roles.begin(), group.roles.end(), [](runtime::CheckpointRole role) {
                    return role == runtime::CheckpointRole::InputReplay ||
                           role == runtime::CheckpointRole::LongAnchor;
                });
@@ -3376,7 +3351,7 @@ public:
     // (the end of the last message, before the generation prompt), so "last" is the deepest group
     // within kEndpointReserveTokens of the end. Only a group at the prompt's end asks the Engine to
     // evict for the endpoint too; for the others the endpoint's room comes from free slabs here, or
-    // at finish (Program::endpoint_room_victims and the Engine's make_endpoint_room).
+    // at finish (the Engine's make_endpoint_room).
     std::optional<CapturePreparation> prepare_capture(SequenceHandle sequence) {
         require_sequence(sequence);
         if (!cache_ || !L().permit) { return std::nullopt; }
@@ -3921,12 +3896,14 @@ private:
             if (released != 0) {
                 g_endpoint_room_releases.fetch_add(1, std::memory_order_relaxed);
                 diagnostic("context cache: released " + std::to_string(released) +
-                           " superseded checkpoint(s) of this conversation (" + std::to_string(released_bytes >> 20) +
+                           " checkpoint(s) for rolling working-set room (" + std::to_string(released_bytes >> 20) +
                            " MiB) for its endpoint");
             }
             record_capture(start, frontier);
             return out.front();
         } catch (...) {
+            ++endpoints_skipped_;
+            g_endpoints_skipped.fetch_add(1, std::memory_order_relaxed);
             try {
                 diagnostic("context cache: the endpoint capture failed; the next turn resumes from the prompt's checkpoint");
             } catch (...) {}
@@ -8083,10 +8060,8 @@ std::uint64_t Program::process_endpoint_room_releases() noexcept {
     return detail::g_endpoint_room_releases.load(std::memory_order_relaxed);
 }
 
-std::vector<CheckpointHandle> Program::endpoint_room_victims(SequenceHandle sequence,
-                                                             std::span<const CheckpointHandle> points,
-                                                             std::size_t shortage) {
-    return impl_->endpoint_room_victims(sequence, points, shortage);
+void Program::record_endpoint_reclaim(SequenceHandle sequence, std::size_t points, std::size_t bytes) {
+    impl_->record_endpoint_reclaim(sequence, points, bytes);
 }
 
 std::uint64_t Program::process_resident_resumes() noexcept {

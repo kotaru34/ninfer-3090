@@ -2105,12 +2105,17 @@ latest four remain write candidates. Exact reads of already-published prefixes d
 request to repeat a marker.
 
 These fields are optimization hints. A legal boundary that cannot be represented as an exact
-rendered-token frontier is ignored without changing prompt content. `prompt_cache_key` is not a
-prefix identity, but on Chat Completions and Responses a non-empty key (at most 256 bytes) tells the
-Engine the conversation will be extended, and it keeps a private long-anchor checkpoint at the end of
-the prompt, so an agent loop with no new user turn between requests resumes from its previous request.
-Valid TTL/retention values are accepted, but NInfer does not
-promise their wall-clock residency; physical retention follows the resource scheduler.
+rendered-token frontier is ignored without changing prompt content. Chat Completions always
+requests a private canonical message-tail anchor, including anonymous tool results; this takes
+one of the bounded marker slots, retaining the newest remaining protocol candidates. A non-empty
+`prompt_cache_key` (at most 256 bytes) identifies the client-managed conversation lineage for
+Chat Completions and eligible Responses requests. It is not a token identity: checkpoint reuse
+still requires an exact matching prefix. Use a distinct key per conversation.
+
+Flash-Next's active endpoint and prompt tail can replace inactive history regardless of its old
+reuse score, while excluding pinned prefixes and active/queued readers. Older rolling anchors
+are compacted and inactive scratch/RAM records expire under `--context-store-ttl-hours`.
+Protocol TTL/retention hints do not promise wall-clock residency.
 
 When the Host tier is full, a write competes for a place by what it would save:
 - **Proven entries are protected.** A prefix that a second request has used, such as shared

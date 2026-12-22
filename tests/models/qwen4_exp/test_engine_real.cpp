@@ -1905,7 +1905,8 @@ int endpoint_room_check(const std::string& artifact, const std::vector<std::stri
     PromptInput chat;
     chat.options.enable_thinking   = false;
     chat.options.preserve_thinking = true;
-    std::uint32_t previous_prompt = 0, resumed = 0;
+    std::uint32_t previous_prompt = 0, resumed = 0, advancing = 0;
+    std::uint64_t peak_host = 0;
     for (std::uint32_t turn = 1; turn <= turns; ++turn) {
         chat.messages.push_back(text(ChatRole::User, "Revision " + std::to_string(turn) +
                                                          " of src/pump/pressure.cpp follows. In one sentence, what "
@@ -1921,13 +1922,17 @@ int endpoint_room_check(const std::string& artifact, const std::vector<std::stri
                     prompt, r.reused_prompt_tokens, r.generated_token_ids.size(),
                     static_cast<double>(engine.memory_summary().host_context_occupied_bytes) / (1 << 20),
                     static_cast<double>(host) / (1 << 20));
+        peak_host = std::max<std::uint64_t>(peak_host, engine.memory_summary().host_context_occupied_bytes);
         if (turn > 1 && r.reused_prompt_tokens > previous_prompt) { ++resumed; }
+        // Canonical templates need not extend the generated endpoint verbatim,
+        // but the stable boundary should be within the preceding prompt's tail.
+        if (turn > 1 && r.reused_prompt_tokens + 64 >= previous_prompt) { ++advancing; }
         previous_prompt = prompt;
         chat.messages.push_back(text(ChatRole::Assistant, r.content));
     }
     const std::uint64_t skipped  = models::qwen4_exp::Program::process_endpoints_skipped() - skipped_before;
     const std::uint64_t released = models::qwen4_exp::Program::process_endpoint_room_releases() - released_before;
-    std::printf("endpoint room: %llu endpoint(s) skipped, %llu kept by releasing superseded points; %u of %u turns "
+    std::printf("endpoint room: %llu endpoint(s) skipped, %llu kept by rolling working-set reclaim; %u of %u turns "
                 "resumed past the previous prompt (from its endpoint)\n",
                 static_cast<unsigned long long>(skipped), static_cast<unsigned long long>(released), resumed, turns - 1);
     bool ok = true;
@@ -1935,8 +1940,13 @@ int endpoint_room_check(const std::string& artifact, const std::vector<std::stri
         std::printf("FAIL: a turn skipped its endpoint for lack of Host room\n");
         ok = false;
     }
-    if (released == 0) {
-        std::printf("FAIL: the Host tier never filled, so the check proved nothing: raise --turns (--host-mib below 512 turns the cache off)\n");
+    if (released == 0 && peak_host < host * 4 / 5) {
+        std::printf("FAIL: insufficient Host pressure (peak %.0f MiB); raise --turns\n",
+                    static_cast<double>(peak_host) / (1 << 20));
+        ok = false;
+    }
+    if (advancing != turns - 1) {
+        std::printf("FAIL: only %u/%u turns recovered the previous prompt tail\n", advancing, turns - 1);
         ok = false;
     }
     std::printf(ok ? "qwen4_exp endpoint room checks passed\n" : "FAIL: qwen4_exp endpoint room checks\n");

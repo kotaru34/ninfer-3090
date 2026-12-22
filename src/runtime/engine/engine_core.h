@@ -83,6 +83,8 @@ public:
     // for any other, the option is refused at startup and the Engine never takes the path.
     using ProgramType = typename ModelContract::Program;
     using BasePlan    = typename ModelContract::RequestBasePlan;
+    static constexpr bool kRollingCacheCapable =
+        requires(ProgramType& program, SequenceHandle sequence) { program.endpoint_need(sequence); };
     // Token logprobs need a Program whose pending batch can carry them (the Qwen3.5 one).
     static constexpr bool kLogprobsCapable =
         requires(const typename ModelContract::PendingBatch& pending) {
@@ -160,7 +162,8 @@ public:
           lossy_options_(options.lossy_prefill),
           progress_anchor_tokens_(options.progress_anchors_shared ? options.progress_anchor_tokens : 0),
           fault_listener_(options.fault_listener),
-          resources_(options.context_cache.enabled, std::move(context_cost)) {
+          resources_(options.context_cache.enabled, std::move(context_cost)),
+          live_cache_ttl_(options.context_store.ttl) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             options.max_pending_requests == 0 || pending_timeout_.count() <= 0) {
             throw std::invalid_argument("Engine core bounds are invalid");
@@ -1441,6 +1444,9 @@ private:
             }
             resources_.finish(*instance_.program, request->continuation_owner, *request->base_plan,
                               request->publication_order);
+            if constexpr (requires { instance_.program->endpoint_need(*request->sequence); }) {
+                resources_.compact_rolling_owner(*instance_.program, request->continuation_owner);
+            }
             request->continuation_owner = 0;
             request->generation_timings = finished.timings;
             request->speculative_stats  = std::move(finished.speculative);
@@ -1871,10 +1877,8 @@ private:
     }
 
     // A Program whose finish() copies the endpoint into the Host tier (Qwen3.8-Flash-Next) says how
-    // many bytes it still has to allocate; this evicts for them as an optional capture of the
-    // request's continuation would, under the same admission: the dialogue's own reuse lets it take
-    // proven history only where it recovers more than it costs, and history the store holds costs
-    // its read. A refusal leaves finish() to skip the endpoint, as before.
+    // many bytes it still has to allocate. Reserve space for its live rolling endpoint
+    // before finish, using reader-safe physical release quotes rather than optional admission.
     void make_endpoint_room(const std::shared_ptr<Request>& request) {
         auto& program = *instance_.program;
         if constexpr (requires { program.endpoint_need(*request->sequence); }) {
@@ -1896,39 +1900,16 @@ private:
                 need = program.endpoint_need(*request->sequence);
                 if (!need || need->host_bytes == 0 || need->host_bytes <= free()) { return; }
             }
-            // Then the dialogue's own points the endpoint supersedes (a Program that names them):
-            // its next turn resumes from the endpoint, and those points (this prompt's checkpoint
-            // a few tokens short of it, older turns' anchors) only serve a retry or an edit. Without
-            // this a full tier kept the prompt's checkpoint and refused the endpoint every turn.
-            if constexpr (requires(std::span<const typename decltype(resources_.points(0))::value_type> points) {
-                              program.endpoint_room_victims(*request->sequence, points, std::size_t{});
-                          }) {
-                constexpr ReclaimRights rights{.purpose = ReclaimPurpose::OptionalWrite};
-                auto points = resources_.points(request->continuation_owner);
-                std::erase_if(points, [&](const auto handle) { return !resources_.erasable(handle, rights); });
-                const auto victims =
-                    program.endpoint_room_victims(*request->sequence, points, need->host_bytes - free());
-                bool released = false;
-                for (const auto handle : victims) { released = resources_.erase(program, handle, rights) || released; }
-                if (released) { scheduler_.capacity_released(); }
-                if (need->host_bytes <= free()) { return; }
-            }
-            const auto admission = resources_.capture_admission(program, request->continuation_owner,
-                                                                *request->base_plan, need->frontier);
-            auto decision = resources_.begin_reclaim(program, admission);
-            const auto victims =
-                resources_.host_victims(program, need->host_bytes, std::nullopt, {}, {}, admission, &decision);
-            if (victims && !victims->empty()) {
-                resources_.commit_host_victims(program, *victims, decision);
-                scheduler_.capacity_released();
-            }
-            // Flash-Next's next endpoint is a rolling working-set write, not a new one-off
-            // prefix. Keep the ordinary marginal-gain admission first; on refusal a proven,
-            // actively reused dialogue can replace older inactive history without sacrificing
-            // its own TurnClosure recovery point or any in-flight reader.
-            if (need->host_bytes > free() && request->admitted_begin &&
-                request->admitted_begin->reused_prompt_tokens &&
-                resources_.reclaim_rolling_host(program, request->continuation_owner, need->host_bytes)) {
+            // The new endpoint is mandatory working-set state, not an optional
+            // unrelated prefix. Quote one complete placement before evicting anything.
+            const auto before = free();
+            std::size_t released = 0;
+            if (resources_.reclaim_rolling_host(program, request->continuation_owner,
+                                                need->host_bytes, &*request->base_plan, true,
+                                                &released)) {
+                if constexpr (requires { program.record_endpoint_reclaim(*request->sequence, released, free() - before); }) {
+                    program.record_endpoint_reclaim(*request->sequence, released, free() - before);
+                }
                 scheduler_.capacity_released();
             }
         }
@@ -1960,6 +1941,26 @@ private:
                 return true;
             }
             if (instance_.program->has_context_transaction()) { return false; }
+            if constexpr (requires { instance_.program->capture_is_rolling_tail(*request->sequence); }) {
+                // Capture the newest stable input boundary even for a first request or
+                // a rewritten prompt. Never price this working-set write as speculative
+                // marginal coverage; it is the fallback when the tool output is rewritten.
+                if (capture->host_bytes && !capture->shortage.main_kv_pages &&
+                    !capture->shortage.backend_kv_pages &&
+                    instance_.program->capture_is_rolling_tail(*request->sequence)) {
+                    (void)instance_.program->release_redundant_host({}, request->sequence);
+                    if (resources_.reclaim_rolling_host(*instance_.program,
+                                                        request->continuation_owner,
+                                                        capture->host_bytes,
+                                                        &*request->base_plan, false)) {
+                        scheduler_.capacity_released();
+                        continue;
+                    }
+                    instance_.program->skip_capture(*request->sequence);
+                    decision.reset();
+                    continue;
+                }
+            }
             const auto admission = resources_.capture_admission(
                 *instance_.program, request->continuation_owner, *request->base_plan,
                 capture->frontier,
@@ -2012,19 +2013,6 @@ private:
                 resources_.reclaim(*instance_.program, capture->shortage, {}, decision->reclaim);
             if (progress == ReclaimProgress::Transferring) { return false; }
             if (progress == ReclaimProgress::Changed) { continue; }
-            if constexpr (requires { instance_.program->capture_is_rolling_tail(*request->sequence); }) {
-                // A tool-call endpoint may not match the next request's canonical serialization.
-                // Keep the latest private prompt checkpoint as the stable rolling fallback too.
-                if (capture->host_bytes && !capture->shortage.main_kv_pages &&
-                    !capture->shortage.backend_kv_pages && request->admitted_begin &&
-                    request->admitted_begin->reused_prompt_tokens &&
-                    instance_.program->capture_is_rolling_tail(*request->sequence) &&
-                    resources_.reclaim_rolling_host(*instance_.program, request->continuation_owner,
-                                                    capture->host_bytes)) {
-                    scheduler_.capacity_released();
-                    continue;
-                }
-            }
             instance_.program->skip_capture(*request->sequence);
             decision.reset();
         }
@@ -5440,6 +5428,22 @@ private:
         }
     }
 
+    void maintain_rolling_cache() {
+        if constexpr (kRollingCacheCapable) {
+            const auto now = Clock::now();
+            if (now < next_cache_maintenance_ || instance_.program->has_context_transaction()) { return; }
+            next_cache_maintenance_ = now + std::chrono::seconds(30);
+            if (resources_.expire_idle(*instance_.program, now, live_cache_ttl_, true)) {
+                scheduler_.capacity_released();
+                publish_runtime_stats();
+            }
+            // The store also needs expiry during a quiet server, not just after a write.
+            if (store_.store && resident_empty() && paused_.empty()) {
+                try { store_.store->maintain(); } catch (...) {} // store failure must not stop inference
+            }
+        }
+    }
+
     void worker_loop() noexcept {
         for (;;) {
             {
@@ -5449,8 +5453,9 @@ private:
                     const auto woken = [&] {
                         return stopping_ || !pending_.empty() || !probes_.empty();
                     };
-                    if (store_.sink && (store_.idle_persist.count() > 0 ||
-                                        store_flush_.load(std::memory_order_acquire))) {
+                    if ((kRollingCacheCapable && live_cache_ttl_.count() > 0) ||
+                        (store_.sink && (store_.idle_persist.count() > 0 ||
+                                        store_flush_.load(std::memory_order_acquire)))) {
                         // Wake up now and then to write idle continuations to the store.
                         queue_cv_.wait_for(lock, std::chrono::seconds(1), woken);
                     } else {
@@ -5514,6 +5519,7 @@ private:
                     }
                 }
                 (void)settle_terminal_requests(boundary);
+                maintain_rolling_cache();
                 cancel_active_requests(snapshot_cancellations(), boundary);
                 for (auto it = paused_.begin();
                      !instance_.program->has_context_transaction() && it != paused_.end();) {
@@ -5809,6 +5815,8 @@ private:
     bool idle_writeback_open_ = false;
     const std::function<void(const EngineFaultEvent&)> fault_listener_;
     ResourceManagement resources_;
+    const std::chrono::seconds live_cache_ttl_;
+    Clock::time_point next_cache_maintenance_{};
 
     mutable std::mutex execution_mutex_;
     // Summary-strategy reuse probes waiting for the worker (guarded by queue_mutex_).

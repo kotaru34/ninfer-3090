@@ -12,7 +12,7 @@ import tempfile
 import cache_policy_025 as policy
 
 BASE = Path(__file__).resolve().parents[2]
-OLD = "0.25.0-rtx3090+edd40baaf"
+OLD = "0.25.0-rtx3090+4f3b46ca7"
 
 
 def digest(path):

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <deque>
@@ -358,6 +359,7 @@ public:
                     proven_frontier = choice.source.reused_tokens;
                     // A hit revives a superseded branch into ordinary ranking.
                     owner->superseded = false;
+                    owner->last_used = std::chrono::steady_clock::now();
                     // Consuming a branch replaces its proof. A shallower independent
                     // Fork has its own new evidence and leaves its donor's pair intact.
                     if (choice.take_over || proven_frontier >= owner->proven_frontier) {
@@ -367,6 +369,7 @@ public:
                     if (choice.take_over) { token = owner->token; }
                 } else if (auto* shared = find_shared(choice.shared_entry)) {
                     shared->priority = {.reused = true, .last_demand = used_at};
+                    shared->last_used = std::chrono::steady_clock::now();
                 }
             }
             if (!token) {
@@ -390,6 +393,7 @@ public:
             }
         }
         auto* owner              = find_owner(token);
+        owner->last_used          = std::chrono::steady_clock::now();
         owner->active            = true;
         owner->publication_order = publication_order;
         replace_points(program, *owner, carried);
@@ -494,6 +498,7 @@ public:
                 std::uint64_t publication_order) {
         auto* owner = find_owner(token);
         if (!owner) { return; }
+        owner->last_used          = std::chrono::steady_clock::now();
         owner->active            = false;
         owner->publication_order = publication_order;
         const auto& advice       = base.context_cache();
@@ -504,7 +509,11 @@ public:
             });
             if (!newer) {
                 for (auto& other : owners_) {
-                    if (other.session == advice.session_key) { other.session.reset(); }
+                    if (other.token != token && other.session == advice.session_key) {
+                        other.session.reset();
+                        other.superseded = true;
+                        other.priority = {};
+                    }
                 }
                 owner->session = advice.session_key;
             }
@@ -632,36 +641,150 @@ public:
         commit_release(program, handles, cursor);
     }
 
-    // A repeatedly adopted conversation's rolling working set must make forward progress
-    // even if its next private checkpoint has no independent demand yet. The normal optional
-    // admission prices only the marginal suffix and can starve a hot agent loop forever.
-    // After that admission refuses, reclaim only older inactive history, in the usual ranked
-    // order, with OptionalWrite rights. Never displace the current or another live conversation,
-    // a newer proven holder, a pinned prefix, or a queued/binding reader. Commit only a full
-    // placement; the ordinary eviction hook preserves durable history where configured.
-    bool reclaim_rolling_host(Program& program, OwnerToken token, std::size_t bytes) {
+    // Endpoint and canonical prompt-tail checkpoints are a live working-set write, not
+    // speculative prefix admission. A marginal-recovery score must not strand a dialogue
+    // at an old frontier. Reclaim inactive history (even formerly hot history) and obsolete
+    // points of this owner, but never a reader, pinned prefix or another active owner.
+    // Keep the deepest matching prompt fallback when publishing an output endpoint: a
+    // canonical tool-call rewrite can make the output tokens unsuitable for the next turn.
+    bool reclaim_rolling_host(Program& program, OwnerToken token, std::size_t bytes,
+                              const Base* base, bool endpoint, std::size_t* released_count = nullptr) {
         constexpr ReclaimRights rights{.purpose = ReclaimPurpose::OptionalWrite};
-        auto decision = begin_reclaim(program, std::nullopt, rights);
+        prune(program);
         const auto* owner = find_owner(token);
-        if (!owner || !owner->active || !owner->priority.reused || bytes == 0) { return false; }
+        if (!owner || !owner->active || bytes == 0) { return false; }
+        const auto usage = program.physical_usage();
+        const auto free = usage.capacity.host_bytes - usage.occupied.host_bytes;
+        if (bytes <= free) { return true; }
+        if (bytes > usage.capacity.host_bytes) { return false; }
+        const auto shortage = bytes - free;
+
         std::vector<Handle> excluded;
         for (const auto& entry : owners_) {
-            if (entry.active || (entry.priority.reused &&
-                                 entry.priority.last_demand >= owner->priority.last_demand)) {
+            if (entry.active && (entry.token != token || !base)) {
                 for (const auto& point : entry.points) { excluded.push_back(point.handle); }
             }
         }
-        for (const auto& entry : shared_) {
-            if (entry.pinned || (entry.priority.reused &&
-                                 entry.priority.last_demand >= owner->priority.last_demand)) {
-                excluded.push_back(entry.handle);
+        // Keep the best canonical recovery point, independently of the old endpoint.
+        if (base && endpoint) {
+            std::optional<Handle> fallback;
+            std::uint32_t depth = 0;
+            for (const auto& point : owner->points) {
+                if (point.role == CheckpointRole::Continuation) { continue; }
+                const auto frontier = program.checkpoint_metadata(point.handle).frontier;
+                const auto key = base->prefix_shortlist_key(frontier);
+                if (key && *key == program.checkpoint_key(point.handle, frontier) && frontier > depth) {
+                    fallback = point.handle;
+                    depth = frontier;
+                }
+            }
+            if (fallback) { excluded.push_back(*fallback); }
+        }
+        // Catalog order is already superseded-first / cold-first. Own obsolete private
+        // images are cheaper to discard than another dialogue's sole recovery frontier.
+        auto ordered = victims();
+        if (base) {
+            std::stable_partition(ordered.begin(), ordered.end(), [&](Handle h) {
+                return std::any_of(owner->points.begin(), owner->points.end(),
+                                   [&](const auto& p) { return p.handle == h; }) &&
+                       catalog_reference_count(h) == 1;
+            });
+        }
+        std::erase_if(ordered, [&](Handle h) {
+            return contains(excluded, h) || !erasable(h, rights) ||
+                   !program.valid_checkpoint(h) || program.checkpoint_metadata(h).leased;
+        });
+        // Quote the aggregate, not a sum of per-point sizes: shared KV slabs free only
+        // when their last reference goes. Search the shortest sufficient ordered prefix.
+        // No cache contents are touched on an impossible placement.
+        if (ordered.empty() || program.host_bytes_released(ordered) < shortage) { return false; }
+        std::size_t lo = 1, hi = ordered.size();
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            if (program.host_bytes_released(std::span<const Handle>(ordered).first(mid)) >= shortage) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
             }
         }
-        const auto victims = host_victims(program, bytes, std::nullopt, {}, excluded,
-                                          std::nullopt, &decision, rights);
-        if (!victims || victims->empty()) { return false; }
-        commit_host_victims(program, *victims, decision);
+        ordered.resize(lo);
+        for (std::size_t i = ordered.size(); i-- > 0;) {
+            auto without = ordered;
+            without.erase(without.begin() + static_cast<std::ptrdiff_t>(i));
+            if (program.host_bytes_released(without) >= shortage) { ordered = std::move(without); }
+        }
+        ReclaimCursor decision;
+        decision.rights = rights;
+        commit_host_victims(program, ordered, decision);
+        if (released_count) { *released_count = ordered.size(); }
         return true;
+    }
+
+    // Flash-Next keeps one recent private long anchor in addition to the input replay
+    // point and endpoint. Drop older anchors only after a newer point has been published.
+    // Queued / binding readers retain their original contents until they settle.
+    void compact_rolling_owner(Program& program, OwnerToken token) {
+        constexpr ReclaimRights rights{.purpose = ReclaimPurpose::OptionalWrite};
+        const auto* owner = find_owner(token);
+        if (!owner) { return; }
+        std::optional<Handle> deepest;
+        std::uint32_t depth = 0;
+        std::vector<Handle> old;
+        for (const auto& point : owner->points) {
+            if (point.role != CheckpointRole::LongAnchor ||
+                !program.valid_checkpoint(point.handle)) { continue; }
+            const auto frontier = program.checkpoint_metadata(point.handle).frontier;
+            if (!deepest || frontier >= depth) {
+                if (deepest) { old.push_back(*deepest); }
+                deepest = point.handle;
+                depth = frontier;
+            } else {
+                old.push_back(point.handle);
+            }
+        }
+        for (const auto handle : old) {
+            // A different owner may have forked while sharing this point.
+            if (catalog_reference_count(handle) == 1 && erasable(handle, rights) &&
+                !program.checkpoint_metadata(handle).leased) {
+                (void)erase(program, handle, rights);
+            }
+        }
+    }
+
+    // Real wall-clock inactivity, independent of how many requests arrived. Expire
+    // only cache contents, never live execution, a held source or a pinned graft.
+    std::size_t expire_idle(Program& program, std::chrono::steady_clock::time_point now,
+                            std::chrono::steady_clock::duration ttl,
+                            bool retire_superseded = false) {
+        constexpr ReclaimRights rights{.purpose = ReclaimPurpose::OptionalWrite};
+        prune(program);
+        const auto stale = [&](const auto& owner) {
+            return !owner.active && ((retire_superseded && owner.superseded) ||
+                                    (ttl.count() > 0 && now - owner.last_used >= ttl));
+        };
+        std::vector<Handle> expired;
+        for (const auto& owner : owners_) {
+            if (!stale(owner)) { continue; }
+            for (const auto& point : owner.points) {
+                if (!contains(expired, point.handle)) { expired.push_back(point.handle); }
+            }
+        }
+        for (const auto& entry : shared_) {
+            if (!entry.pinned && ttl.count() > 0 && now - entry.last_used >= ttl &&
+                !contains(expired, entry.handle)) { expired.push_back(entry.handle); }
+        }
+        std::size_t removed = 0;
+        for (const auto handle : expired) {
+            const bool live = std::any_of(owners_.begin(), owners_.end(), [&](const auto& o) {
+                return !stale(o) && std::any_of(o.points.begin(), o.points.end(),
+                                             [&](const auto& p) { return p.handle == handle; });
+            });
+            if (!live && erasable(handle, rights) && program.valid_checkpoint(handle) &&
+                !program.checkpoint_metadata(handle).leased && erase(program, handle, rights)) {
+                ++removed;
+            }
+        }
+        return removed;
     }
 
     // Whether erase(handle, rights) may release it: the catalog references it, it is not a pinned
@@ -1024,7 +1147,7 @@ public:
         std::vector<RetainedOwner> out;
         out.reserve(owners_.size());
         for (const auto& owner : owners_) {
-            if (owner.points.empty()) { continue; }
+            if (owner.points.empty() || owner.superseded) { continue; }
             out.push_back({.token   = owner.token,
                            .active  = owner.active,
                            .session = owner.session,
@@ -1260,6 +1383,7 @@ private:
         bool superseded = false;
         std::optional<SessionKey> session;
         std::vector<Point> points;
+        std::chrono::steady_clock::time_point last_used = std::chrono::steady_clock::now();
     };
 
     // A rewrite must reproduce this much of an old branch beyond its reused source before
@@ -1380,6 +1504,7 @@ private:
         std::uint64_t retained_at;
         bool pinned = false;
         std::uint64_t since = 0; // as Point::since
+        std::chrono::steady_clock::time_point last_used = std::chrono::steady_clock::now();
     };
 
     static bool contains(std::span<const Handle> handles, Handle handle) {

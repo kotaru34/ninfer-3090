@@ -266,6 +266,8 @@ void test_frames_eviction_and_direct(cudaStream_t stream) {
     require(same(h.restore(first), a), "evicted slabs restore from the file");
     const auto after = tier.stats();
     require(after.slabs_read - before.slabs_read > 0, "some of them came from the file");
+    require(same(h.restore(first), a), "promoted slabs still restore exact bytes");
+    require(tier.stats().slabs_read == after.slabs_read, "second restore of active working set did not hit RAM");
     require(same(h.restore(range(120, 8)), c) && same(h.restore(range(100, 8)), b), "the later captures restore");
     // A capture larger than half the frames goes straight to the file through the bounce halves.
     const auto big = range(200, 12);

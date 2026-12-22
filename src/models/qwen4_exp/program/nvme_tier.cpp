@@ -350,6 +350,10 @@ void NvmeTier::copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t
             gather(gathers, descriptors_[0], stream);
         }
     }
+    // A disk hit is a use, too. When this working set fits in RAM, promote the
+    // missing slabs as clean frames. A larger scan must not flush the hot cache.
+    const bool promote = slabs.size() <= frames_.size();
+    bool initial_gather_settled = missing.size() == slabs.size();
     const std::size_t batch = options_.bounce_slabs;
     try {
         for (std::size_t b = 0; b * batch < missing.size(); ++b) {
@@ -358,9 +362,24 @@ void NvmeTier::copy(std::span<const SlabCopy> copies, bool to_tier, cudaStream_t
             const auto slice = std::span<const std::uint32_t>(missing).subspan(b * batch, std::min(batch, missing.size() - b * batch));
             const auto requests = half_requests(slice, h);
             file_->read(requests);
+            if (promote && !initial_gather_settled) {
+                // Initial RAM copies may still be reading a frame that acquire()
+                // would evict. Finish those copies once, before replacing frames.
+                check(cudaStreamSynchronize(stream), "restore RAM promotion");
+                initial_gather_settled = true;
+            }
             {
-                std::lock_guard lock(mutex_);
+                std::unique_lock lock(mutex_);
                 stats_.slabs_read += slice.size();
+                if (promote) {
+                    for (std::size_t i = 0; i < slice.size(); ++i) {
+                        if (frame_of_[slice[i]] >= 0) { continue; }
+                        const auto f = acquire(lock, slice[i], false);
+                        if (f < 0) { break; } // dirty/stuck frames retain their only copy
+                        std::memcpy(frame(static_cast<std::uint32_t>(f)), half(h) + i * sb, sb);
+                        make_clean(static_cast<std::uint32_t>(f));
+                    }
+                }
             }
             std::vector<GatherCopy> gathers;
             const BatchLookup lookup{slice, half(h), sb};

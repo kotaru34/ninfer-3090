@@ -1004,14 +1004,15 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
                                  JsonFormatProtocol::Chat);
     parse_structured_outputs(body, output.generation);
     apply_openai_prompt_cache_policy(output.generation, cache_policy);
-    // Same grant the Responses and Anthropic parsers make: a client that names its conversation
-    // (prompt_cache_key) has told us the prompt will be extended, so keep a resumable point at its
-    // end. The automatic boundary above sits before the last user message, so a tool-calling
-    // exchange (many requests, no new user turn between them) would otherwise resume from the start
-    // of the exchange rather than from the previous request.
-    output.generation.private_cache_boundary_at_prompt_end =
-        body.contains("prompt_cache_key") && body.at("prompt_cache_key").is_string() &&
-        !body.at("prompt_cache_key").get_ref<const std::string&>().empty();
+    // A Chat Completions request may be the next agent step even without a
+    // client-supplied cache key. Keep a private canonical message-tail anchor,
+    // including tool results, so template rewriting cannot strand the loop at
+    // the beginning of the last user exchange.
+    output.generation.private_cache_boundary_at_prompt_end = true;
+    if (body.contains("prompt_cache_key") && body.at("prompt_cache_key").is_string() &&
+        !body.at("prompt_cache_key").get_ref<const std::string&>().empty()) {
+        output.cache_hints.session_key = body.at("prompt_cache_key").get<std::string>();
+    }
     return output;
 }
 

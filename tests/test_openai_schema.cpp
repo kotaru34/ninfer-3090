@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -250,22 +251,28 @@ int test_ignore_eos_with_constraints() {
 // prompt that Responses (prompt_cache_key) and Anthropic (cache_control) requests get.
 int test_prompt_cache_key_grants_long_anchor() {
     int failures = 0;
-    failures += check(!parse(base_request()).generation.private_cache_boundary_at_prompt_end,
-                      "a Chat request that names no conversation gets no long anchor");
+    const auto anonymous = prompt(parse(base_request()).generation);
+    failures += check(parse(base_request()).generation.private_cache_boundary_at_prompt_end &&
+                          !anonymous.context_cache.markers.empty() &&
+                          anonymous.context_cache.markers.front().kind ==
+                              ninfer::PromptCacheMarkerKind::PrivateLongAnchor &&
+                          anonymous.context_cache.markers.front().after_message_count == 1,
+                      "anonymous Chat retains a canonical rolling tail");
 
     Json keyed              = base_request();
     keyed["prompt_cache_key"] = "pi-session-1";
-    failures += check(parse(keyed).generation.private_cache_boundary_at_prompt_end,
+    failures += check(parse(keyed).generation.private_cache_boundary_at_prompt_end &&
+                      parse(keyed).cache_hints.session_key == "pi-session-1",
                       "a Chat prompt_cache_key grants a long anchor at the end of the prompt");
 
     Json null_key              = base_request();
     null_key["prompt_cache_key"] = nullptr;
-    failures += check(!parse(null_key).generation.private_cache_boundary_at_prompt_end,
+    failures += check(parse(null_key).generation.private_cache_boundary_at_prompt_end && !parse(null_key).cache_hints.session_key,
                       "a null prompt_cache_key names no conversation");
 
     Json empty_key              = base_request();
     empty_key["prompt_cache_key"] = "";
-    failures += check(!parse(empty_key).generation.private_cache_boundary_at_prompt_end,
+    failures += check(parse(empty_key).generation.private_cache_boundary_at_prompt_end && !parse(empty_key).cache_hints.session_key,
                       "an empty prompt_cache_key names no conversation");
 
     // A gateway that namespaces keys per user sends well over 64 bytes; the Responses parser
@@ -284,10 +291,25 @@ int test_prompt_cache_boundaries() {
     using Location = ninfer::PromptCacheMarkerLocation;
     using Evidence = ninfer::SharedCandidateEvidence;
     int failures   = 0;
+    // The existing external shared-marker contract still applies independently of
+    // the private rolling tail, which must be present even in explicit mode.
+    const auto shared_prompt = [&](const GenerationRequest& request) {
+        auto prepared = prompt(request);
+        auto& markers = prepared.context_cache.markers;
+        const auto tail = std::find_if(markers.begin(), markers.end(), [](const auto& marker) {
+            return marker.kind == ninfer::PromptCacheMarkerKind::PrivateLongAnchor;
+        });
+        failures += check(tail != markers.end() &&
+                              tail->after_message_count == prepared.messages.size() &&
+                              tail->location == Location::MessageBoundary,
+                          "every Chat prompt has its canonical private message-tail boundary");
+        if (tail != markers.end()) { markers.erase(tail); }
+        return prepared;
+    };
     for (const char* role : {"user", "system", "developer"}) {
         Json body = base_request();
         body["messages"].push_back(Json{{"role", role}, {"content", "complete message"}});
-        const auto prepared = prompt(parse(body).generation);
+        const auto prepared = shared_prompt(parse(body).generation);
         const auto& markers = prepared.context_cache.markers;
         failures += check(
             markers.size() == 1 && markers[0].location == Location::MessagePartBoundary &&
@@ -300,7 +322,7 @@ int test_prompt_cache_boundaries() {
     multipart["messages"][0]["content"] = Json::array(
         {Json{{"type", "text"}, {"text", "first"}}, Json{{"type", "text"}, {"text", "second"}}});
     multipart["prompt_cache_options"] = Json{{"mode", "implicit"}};
-    const auto requested              = prompt(parse(multipart).generation);
+    const auto requested              = shared_prompt(parse(multipart).generation);
     failures +=
         check(requested.context_cache.markers.size() == 1 &&
                   requested.context_cache.markers[0].location == Location::MessagePartBoundary &&
@@ -308,7 +330,7 @@ int test_prompt_cache_boundaries() {
                   requested.context_cache.markers[0].evidence == Evidence::RequestedAutomatic,
               "requested implicit caching uses the final source part");
     multipart["prompt_cache_options"] = Json{{"mode", "explicit"}};
-    const auto disabled               = prompt(parse(multipart).generation);
+    const auto disabled               = shared_prompt(parse(multipart).generation);
     failures += check(disabled.context_cache.markers.empty() &&
                           !disabled.context_cache.allow_engine_automatic_shared_prefixes,
                       "explicit mode without markers disables automatic shared writes");
@@ -321,7 +343,7 @@ int test_prompt_cache_boundaries() {
                  {"text", "section " + std::to_string(index)},
                  {"prompt_cache_breakpoint", Json{{"mode", "explicit"}}}});
     }
-    const auto merged = prompt(parse(marked).generation);
+    const auto merged = shared_prompt(parse(marked).generation);
     failures += check(merged.context_cache.markers.size() == 4,
                       "automatic caching reuses an explicitly marked final part");
     for (std::size_t index = 0; index < merged.context_cache.markers.size(); ++index) {
@@ -338,7 +360,7 @@ int test_prompt_cache_boundaries() {
                       merged.context_cache.markers.back().evidence, Evidence::DefaultAutomatic),
               "the final explicit part also carries the automatic opportunity");
     marked["messages"][0]["content"].push_back(Json{{"type", "text"}, {"text", "new tail"}});
-    const auto full = prompt(parse(marked).generation);
+    const auto full = shared_prompt(parse(marked).generation);
     failures += check(full.context_cache.markers.size() == 4,
                       "automatic caching yields to four explicit boundaries");
     for (std::size_t index = 0; index < full.context_cache.markers.size(); ++index) {
@@ -351,7 +373,7 @@ int test_prompt_cache_boundaries() {
 
     Json assistant = base_request();
     assistant["messages"].push_back(Json{{"role", "assistant"}, {"content", "partial answer"}});
-    const auto assistant_prompt = prompt(parse(assistant).generation);
+    const auto assistant_prompt = shared_prompt(parse(assistant).generation);
     failures += check(assistant_prompt.context_cache.markers.size() == 1 &&
                           assistant_prompt.context_cache.markers[0].location ==
                               Location::MessagePartBoundary &&
@@ -367,7 +389,7 @@ int test_prompt_cache_boundaries() {
                                 {"function", Json{{"name", "lookup"}, {"arguments", "{}"}}}}})}});
     tool["messages"].push_back(
         Json{{"role", "tool"}, {"tool_call_id", "call_cache"}, {"content", "result"}});
-    const auto tool_prompt = prompt(parse(tool).generation);
+    const auto tool_prompt = shared_prompt(parse(tool).generation);
     failures +=
         check(tool_prompt.context_cache.markers.size() == 1 &&
                   tool_prompt.context_cache.markers[0].location == Location::MessagePartBoundary &&

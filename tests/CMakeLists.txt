@@ -37,6 +37,9 @@ if(NINFER_TETHYS_VALIDATION_BUNDLE AND NOT NINFER_HOST_ONLY)
     ninfer_qwen4_exp_program_plan_test
     ninfer_qwen4_exp_context_cache_test
     ninfer_qwen4_exp_endpoint_room_test
+    ninfer_resource_manager_test
+    ninfer_openai_schema_test
+    ninfer_qwen4_exp_nvme_tier_test
     ninfer_qwen4_exp_resident_lane_test
     ninfer_qwen4_exp_expert_cache_test
     ninfer_qwen4_exp_rope_positions_test

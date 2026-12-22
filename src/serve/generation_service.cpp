@@ -254,8 +254,13 @@ void trim_cache_markers(std::vector<ninfer::PromptCacheMarker>& markers, std::ui
             unique.push_back(marker);
         }
     }
-    if (unique.size() > maximum) {
-        unique.erase(unique.begin(), unique.end() - static_cast<std::ptrdiff_t>(maximum));
+    while (unique.size() > maximum) {
+        // A private tail is the canonical recovery point for a tool loop, not an
+        // optional shared-cache marker. Retain it when protocol candidates fill the list.
+        const auto victim = std::find_if(unique.begin(), unique.end(), [](const auto& marker) {
+            return marker.kind != ninfer::PromptCacheMarkerKind::PrivateLongAnchor;
+        });
+        unique.erase(victim == unique.end() ? unique.begin() : victim);
     }
     markers = std::move(unique);
 }

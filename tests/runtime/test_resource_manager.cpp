@@ -3276,19 +3276,95 @@ void test_rolling_working_set_progress_at_saturation() {
     auto decision = f.cache.begin_reclaim(f.program, admission);
     require(!f.cache.host_victims(f.program, 40, std::nullopt, {}, {}, admission, &decision),
             "fixture: ordinary marginal admission did not refuse");
-    require(!f.cache.reclaim_rolling_host(f.program, owner, 70) &&
+    require(!f.cache.reclaim_rolling_host(f.program, owner, 70, &turn, true) &&
                 std::all_of(cold.begin(), cold.end(), [&](Handle h) { return f.program.valid_checkpoint(h); }),
             "unsatisfiable rolling placement discarded history");
-    require(f.cache.reclaim_rolling_host(f.program, owner, 40),
+    require(f.cache.reclaim_rolling_host(f.program, owner, 40, &turn, true),
             "proven rolling continuation could not make progress in saturated host");
     require(std::count_if(cold.begin(), cold.end(), [&](Handle h) { return !f.program.valid_checkpoint(h); }) == 2 &&
                 f.program.valid_checkpoint(anchor) && f.program.valid_checkpoint(other) &&
                 f.program.valid_checkpoint(waiting) && f.cache.source_revocations(42) == 0,
             "rolling placement erased active or queued history, or over-reclaimed");
-    const auto fresh = f.begin(Base{.tokens = run(90'000, 1)});
-    require(!f.cache.reclaim_rolling_host(f.program, fresh, 50),
-            "a one-off request acquired rolling continuation's reclaim rights");
+    const Base fresh_base{.tokens = run(90'000, 120)};
+    const auto fresh = f.begin(fresh_base);
+    require(f.cache.reclaim_rolling_host(f.program, fresh, 50, &fresh_base, false),
+            "first request could not place its required canonical anchor");
+    require(f.program.valid_checkpoint(anchor) && f.program.valid_checkpoint(other) &&
+                f.program.valid_checkpoint(waiting), "fresh anchor displaced a live reader");
     f.cache.release_source(f.program, 42);
+}
+
+// The working-set writer must progress even when *all* inactive history is
+// recently proven and the current request has no reused checkpoint yet.
+void test_rolling_fresh_and_hot_history() {
+    Fixture f(100);
+    const auto old = f.program.add(run(10'000, 100), {f.program.host_block(50)}, Role::Continuation);
+    const auto newer = f.program.add(run(20'000, 100), {f.program.host_block(50)}, Role::Continuation);
+    const auto a = f.publish(old);
+    const auto b = f.publish(newer);
+    for (const auto [handle, owner, start] : {std::tuple{old, a, 10'000U}, std::tuple{newer, b, 20'000U}}) {
+        const Base request{.tokens = run(start, 101)};
+        require(f.begin(request, handle, {&handle, 1}) == owner, "fixture did not adopt owner");
+        f.cache.finish(f.program, owner, request, f.next_order);
+    }
+    const Base request{.tokens = run(30'000, 100)};
+    const auto owner = f.begin(request);
+    require(f.cache.reclaim_rolling_host(f.program, owner, 80, &request, false),
+            "proven inactive history blocked the first mandatory tail capture");
+    require(!f.program.valid_checkpoint(old) && !f.program.valid_checkpoint(newer),
+            "working-set placement did not clear the required inactive history");
+}
+
+// Simulate the reported recurrent agent loop under saturation with a bounded
+// allocator. One stable input fallback remains available after every endpoint.
+void test_rolling_agent_loop_and_idle_expiry() {
+    Fixture f(100);
+    const auto cold = f.program.add(run(10'000, 100), {f.program.host_block(30)}, Role::Continuation);
+    f.publish(cold);
+    const auto anchor = f.program.add(run(1, 120), {f.program.host_block(40)}, Role::InputReplay);
+    const auto owner = f.publish(anchor);
+    Handle fallback = anchor;
+    for (unsigned step = 0; step < 15; ++step) {
+        const Base request{.tokens = run(1, 121 + step)};
+        require(f.begin(request, fallback, {&fallback, 1}) == owner, "canonical source abandoned");
+        require(f.cache.reclaim_rolling_host(f.program, owner, 40, &request, false),
+                "agent tail stopped advancing");
+        const auto next = f.program.add(request.tokens, {f.program.host_block(40)}, Role::InputReplay);
+        f.cache.publish(f.program, owner, next);
+        require(f.cache.reclaim_rolling_host(f.program, owner, 40, &request, true),
+                "agent endpoint stopped advancing");
+        const auto end = f.program.add(run(1, 122 + step), {f.program.host_block(40)}, Role::Continuation);
+        f.cache.publish(f.program, owner, end);
+        f.cache.finish(f.program, owner, request, f.next_order);
+        require(f.program.valid_checkpoint(next) && f.program.valid_checkpoint(end), "lost latest recovery point");
+        fallback = next;
+    }
+    const Base queued{.tokens = run(1, 150)};
+    f.cache.retain_source(f.program, 100, f.source(queued, fallback));
+    const auto future = std::chrono::steady_clock::now() + std::chrono::hours(5);
+    f.cache.expire_idle(f.program, future, std::chrono::hours(4), true);
+    require(f.program.valid_checkpoint(fallback), "idle expiry erased a queued reader");
+    f.cache.release_source(f.program, 100);
+    f.cache.expire_idle(f.program, future, std::chrono::hours(4), true);
+    require(!f.program.valid_checkpoint(fallback), "inactive checkpoint survived its TTL");
+}
+
+void test_named_session_rewrite_retires_old_branch() {
+    Fixture f(100);
+    const auto old = f.program.add(run(1, 120), {f.program.host_block(30)}, Role::Continuation);
+    const auto unrelated = f.program.add(run(20'000, 120), {f.program.host_block(30)}, Role::Continuation);
+    f.publish(old, 1);
+    f.publish(unrelated, 2);
+    // Completely changed system prefix, no common token prefix to identify the chat.
+    const Base rewritten{.tokens = run(40'000, 120), .advice = {.session_key = 1}};
+    const auto owner = f.begin(rewritten);
+    const auto next = f.program.add(rewritten.tokens, {f.program.host_block(30)}, Role::Continuation);
+    f.cache.publish(f.program, owner, next);
+    f.cache.finish(f.program, owner, rewritten, f.next_order);
+    f.cache.expire_idle(f.program, std::chrono::steady_clock::now(), std::chrono::seconds(0), true);
+    require(!f.program.valid_checkpoint(old), "named rewritten branch was not retired");
+    require(f.program.valid_checkpoint(next) && f.program.valid_checkpoint(unrelated),
+            "rewrite invalidated another chat");
 }
 
 // A store read slower than the prefill it replaces is no discount: the loss stays the recompute.
@@ -3797,6 +3873,9 @@ int main() {
         test_stored_continuation_is_priced_as_a_disk_restore();
         test_agent_loop_endpoint_evicts_stored_history();
         test_rolling_working_set_progress_at_saturation();
+        test_rolling_fresh_and_hot_history();
+        test_rolling_agent_loop_and_idle_expiry();
+        test_named_session_rewrite_retires_old_branch();
         test_slow_store_read_is_not_a_discount();
         test_release_offers_live_continuations_before_their_points_go();
         test_release_of_a_shallower_point_is_not_offered();
