@@ -1,7 +1,6 @@
 // Diagnostic-only CUPTI flight recorder, CUDA 12.9. No prompt or buffer contents.
 #include <cuda.h>
 #include <cupti.h>
-#include <generated_cuda_meta.h>
 #include <atomic>
 #include <cstdlib>
 #include <cstdio>
