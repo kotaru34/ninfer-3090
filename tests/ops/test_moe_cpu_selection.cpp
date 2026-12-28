@@ -135,8 +135,14 @@ void cap_limits() {
           "cap_limits: mismatched spans are refused");
     check(refused([&] { (void)om::select_cpu_jobs(ints{9}, ints{1}, none, 4, 3, 8); }),
           "cap_limits: an expert outside resident is refused");
-    check(refused([&] { (void)om::select_cpu_jobs(experts, columns, none, 4, 3, 65); }),
-          "cap_limits: max_job_columns above 64 is refused");
+    // The CUDA card profiles intentionally differ: 64 columns on Ampere, 256 on Volta.
+    const int width_limit = ninfer::kVoltaBuild ? 256 : 64;
+    check(om::select_cpu_jobs(ints{0}, ints{width_limit}, none, width_limit / 8, 0, width_limit) == picks{0},
+          "cap_limits: the card's maximum width is accepted");
+    check(om::select_cpu_jobs(ints{0}, ints{width_limit}, none, width_limit / 8 - 1, 0, width_limit).empty(),
+          "cap_limits: the maximum-width job requires all its slots");
+    check(refused([&] { (void)om::select_cpu_jobs(experts, columns, none, 4, 3, width_limit + 1); }),
+          "cap_limits: max_job_columns above the card limit is refused");
     check(refused([&] { (void)om::select_cpu_jobs(experts, columns, none, -1, 3, 8); }),
           "cap_limits: a negative cap is refused");
 }
@@ -212,8 +218,13 @@ void share_zero_takes_none() {
           "share_zero_takes_none: more candidates than misses is refused");
     check(refused([&] { (void)om::select_prefill_cpu_jobs(experts, ints{1}, none, 3, 5, 8); }),
           "share_zero_takes_none: mismatched spans are refused");
-    check(refused([&] { (void)om::select_prefill_cpu_jobs(experts, rows, none, 3, 5, 65); }),
-          "share_zero_takes_none: max_rows above 64 is refused");
+    const int width_limit = ninfer::kVoltaBuild ? 256 : 64;
+    check(om::select_prefill_cpu_jobs(ints{0}, ints{width_limit}, none, 1, 1, width_limit, width_limit / 8) == picks{0},
+          "share_zero_takes_none: the card's maximum width is accepted");
+    check(om::select_prefill_cpu_jobs(ints{0}, ints{width_limit}, none, 1, 1, width_limit, width_limit / 8 - 1).empty(),
+          "share_zero_takes_none: the maximum-width job requires all its slots");
+    check(refused([&] { (void)om::select_prefill_cpu_jobs(experts, rows, none, 3, 5, width_limit + 1); }),
+          "share_zero_takes_none: max_rows above the card limit is refused");
     check(refused([&] { (void)om::select_prefill_cpu_jobs(experts, rows, none, 3, 5, 8, -1); }),
           "share_zero_takes_none: a negative cap is refused");
 }
