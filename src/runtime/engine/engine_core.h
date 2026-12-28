@@ -15,6 +15,8 @@
 #include "runtime/engine/context_cache/resource_manager.h"
 #include "runtime/engine/context_store/context_store.h"
 #include "runtime/engine/context_store/image_id.h"
+#include "runtime/engine/context_store/store_memory.h"
+#include "runtime/engine/context_store/store_writer_room.h"
 #include "runtime/engine/pause_policy.h"
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/shared_prefix_scan.h"
@@ -85,7 +87,7 @@ public:
     using BasePlan    = typename ModelContract::RequestBasePlan;
     static constexpr bool kRollingCacheCapable =
         requires(ProgramType& program, SequenceHandle sequence) { program.endpoint_need(sequence); };
-    // Token logprobs need a Program whose pending batch can carry them (the Qwen3.5 one).
+    // Token logprobs need a Program whose pending batch can carry them (the Qwen3.5 and qwen4_exp ones).
     static constexpr bool kLogprobsCapable =
         requires(const typename ModelContract::PendingBatch& pending) {
             pending.token_logprobs(std::size_t{});
@@ -396,6 +398,7 @@ public:
                 throw RequestError(RequestErrorKind::Unavailable, "chat cache session was invalidated");
             }
             pending_.push_back(request);
+            last_arrival_.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
         }
         request_admission_check();
         queue_cv_.notify_one();
@@ -481,7 +484,10 @@ public:
 
     // Model residency (EngineOptions::suspend). A suspend runs between units while the Engine is
     // idle -- nothing queued, admitted, paused or running, no context transaction -- and refuses
-    // (Overloaded) otherwise; it never cancels work. While suspended nothing executes: a queued
+    // (Overloaded) otherwise; it never cancels work. That holds for a suspend of a model that is
+    // already suspended too, which only sets auto_resume: turning it off under a request reserved
+    // while it was on would fail that request "model is suspended" once it is queued (the same
+    // rule as GenerationService::suspend one layer up). While suspended nothing executes: a queued
     // generation request resumes the model first when auto_resume is set and fails as Unavailable
     // when it is not. A failed resume leaves the model suspended with its state intact, fails the
     // requests that were waiting on it and is retried by the next request or an explicit resume.
@@ -492,27 +498,21 @@ public:
         device_.bind_to_current_thread();
         drain_idle_state_writeback();
         if (suspended_.load(std::memory_order_acquire)) {
-            auto_resume_.store(auto_resume.value_or(suspend_options_.auto_resume),
-                               std::memory_order_release);
+            // Checked and stored under the queue lock, as on the resident path below: submit()
+            // reads auto_resume under it when it reserves a request.
+            {
+                std::lock_guard queue_lock(queue_mutex_);
+                require_idle_for_suspend_locked();
+                auto_resume_.store(auto_resume.value_or(suspend_options_.auto_resume),
+                                   std::memory_order_release);
+            }
             publish_residency();
             return residency();
         }
         if constexpr (kInstanceSuspendable) {
             {
                 std::lock_guard queue_lock(queue_mutex_);
-                // outstanding_ counts a request from the moment submit() reserves it, so one
-                // still preparing its prompt (not yet in pending_) also keeps the engine busy.
-                bool busy = outstanding_ != 0 || !pending_.empty() || materializing_.has_value() ||
-                            !paused_.empty() || context_owner_ != nullptr ||
-                            !sibling_waits_.empty() || admission_decision_.has_value() ||
-                            instance_.program->has_context_transaction();
-                for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                    busy = busy || slots_[lane] != nullptr;
-                }
-                if (busy) {
-                    throw RequestError(RequestErrorKind::Overloaded,
-                                       "model suspend requires an idle engine");
-                }
+                require_idle_for_suspend_locked();
                 // Set before the queue lock is released: a request submitted from here on waits
                 // for the resume (or is refused) instead of racing the release of the memory it
                 // would use.
@@ -588,6 +588,11 @@ public:
         std::function<bool(CheckpointImage&&)> shared_sink;
         std::function<bool()> ready;
         std::function<bool(const std::string&)> queued;
+        // The images the writer has yet to store: visits each, and copies one out by id (false once
+        // the store has it). A conversation evicted a moment ago is resumed from these.
+        using VisitQueued = std::function<void(const std::string&, const CheckpointImage&)>;
+        std::function<void(const VisitQueued&)> for_each_queued;
+        std::function<bool(const std::string&, std::vector<std::uint8_t>&)> read_queued;
         std::function<std::uint64_t()> failures;
         std::function<FailedStoreWrites()> failed_writes;
         // A buffer for the next image's bytes: the writer hands back the last written image's,
@@ -595,6 +600,27 @@ public:
         std::function<std::vector<std::uint8_t>()> export_buffer;
         // A retained continuation unused this long is written in the background; zero disables it.
         std::chrono::milliseconds idle_persist{0};
+        // Writes an image to the store on the calling thread straight from a stream, one chunk at
+        // a time, so it is never held whole (ContextStore::put from a Source). Called only while
+        // the writer is idle; a source that stops throws ContextStore::Aborted, which is Abandoned.
+        enum class StreamResult : std::uint8_t { Stored, Abandoned, Failed };
+        std::function<StreamResult(const ContextStore::Description&, ContextStore::Source&,
+                                   std::span<const ContextStore::Region>)>
+            stream_put;
+        // Whether an image of this many bytes may be copied out for the writer now: its queue has
+        // room for a write of this kind and what the writer holds (queued, in progress, its spare
+        // buffer) stays within its RAM budget. The sink must take an image this let through.
+        // Unset: always.
+        std::function<bool(std::uint64_t, StoreWrite)> may_buffer;
+        // The image last let through will not reach the sink: its export failed.
+        std::function<void()> export_dropped;
+        // The limit reads are charged to, with the writer's images (unset: none), and what has the
+        // writer let go of the buffer it keeps for its next export.
+        std::shared_ptr<StoreMemory> memory;
+        std::function<void()> release_export_buffer;
+        // Background writes only once the Engine has run no request for this long, and then
+        // streamed; write-on-evict off. Zero: no such wait.
+        std::chrono::milliseconds quiet{0};
         // The longest a request waits for its stored session to be read back.
         std::chrono::milliseconds hydration_budget{0};
         // The store keeps a copy in a bucket: a request that finds nothing has the listing
@@ -608,6 +634,7 @@ public:
     void set_context_store(ContextStoreHooks hooks) {
         std::scoped_lock lock(execution_mutex_);
         store_                = std::move(hooks);
+        last_busy_            = Clock::now();
         store_removals_seen_  = store_removal_count();
         store_failures_seen_  = store_.failures ? store_.failures() : 0;
         if (store_.store && !hydration_reader_.joinable()) {
@@ -643,6 +670,12 @@ public:
         }
         resources_.set_durability(std::move(durability));
         publish_store_read_rate();
+        // An idle worker waiting without a timeout (it had no store) starts its idle writes.
+        {
+            std::lock_guard queue_lock(queue_mutex_);
+            store_changed_ = true;
+        }
+        queue_cv_.notify_all();
     }
 
     // Prefill time the cost model expects for a prompt of `tokens` from the root, for ranking
@@ -800,9 +833,22 @@ public:
         forget_removed_store_images();
         std::uint32_t written = 0;
         // Shared prefixes first: each one serves every conversation that starts with it.
+        // Written from the cache a chunk at a time when the Program can (nothing is running), so
+        // shutdown never holds a session's image; stopped at the deadline.
+        const std::function<bool()> past_deadline = [&] { return Clock::now() >= deadline; };
+        using SessionOf = std::remove_cvref_t<
+            decltype(std::declval<typename ResourceManagement::RetainedOwner>().session)>;
         for (const auto handle : unstored_shared(program)) {
             if (Clock::now() >= deadline) { break; }
             try {
+                std::uint64_t streamed = 0;
+                const auto result = stream_to_store(program, std::span<const Checkpoint>(&handle, 1), SessionOf{},
+                                                    true, past_deadline, streamed, StopReason::Deadline);
+                if (result == Streamed::Stored) {
+                    shared_stored_.emplace_back(handle, streamed);
+                    ++written;
+                }
+                if (result != Streamed::Unsupported) { continue; }
                 auto image       = program.export_checkpoints({&handle, 1}, std::nullopt,
                                                               store_.binding, export_buffer());
                 const auto bytes = image.bytes.size();
@@ -828,6 +874,15 @@ public:
             forget_removed_store_images();
             if (owner.active || settled(mark(owner.token), owner.points)) { continue; }
             try {
+                std::uint64_t streamed = 0;
+                const auto result =
+                    stream_to_store(program, owner.points, owner.session, false, past_deadline, streamed,
+                                    StopReason::Deadline);
+                if (result == Streamed::Stored) {
+                    record_stored(owner.token, owner.points, streamed);
+                    ++written;
+                }
+                if (result != Streamed::Unsupported) { continue; }
                 auto image        = program.export_checkpoints(owner.points, owner.session,
                                                                store_.binding, export_buffer());
                 const auto bytes  = image.bytes.size();
@@ -2822,6 +2877,13 @@ private:
                 }
                 request->suspended      = std::move(progress.paused);
                 request->model_state    = EngineRequestState::Paused;
+                if (request->pause_requires_snapshot && !request->suspended->has_snapshot()) {
+                    // start_pause accepted a snapshot-required pause, so its checks said the
+                    // snapshot would be kept; it was not. The request replays (correct output, lost
+                    // work). Counted so serve logs and exports it rather than it passing silently.
+                    ++cumulative_stats_.prefill_yield_snapshot_losses;
+                }
+                request->pause_requires_snapshot = false;
                 request->recovery_route = request->suspended->has_snapshot()
                                               ? GenerationRecoveryRoute::Snapshot
                                               : GenerationRecoveryRoute::Replay;
@@ -3021,7 +3083,8 @@ private:
             return false;
         }
         call.finish(call.failed_timing());
-        request->paused_while_replaying = request->is_replaying();
+        request->paused_while_replaying  = request->is_replaying();
+        request->pause_requires_snapshot = require_snapshot;
         if (!request->is_replaying()) { request->resume_phase = request->model_state; }
         request->model_state = EngineRequestState::Pausing;
         request->paused_at   = pause_started;
@@ -3503,6 +3566,10 @@ private:
                                     !resources_.retained_source(request->id)
                                 ? AdmissionFallbackReason::SourceRevoked
                                 : AdmissionFallbackReason::SourceInvalid;
+                        if (look_again_for_source(request)) {
+                            admission_decision_.reset();
+                            return true;
+                        }
                     }
                     ++decision.current;
                     continue;
@@ -3550,6 +3617,10 @@ private:
                                     !resources_.retained_source(request->id)
                                 ? AdmissionFallbackReason::SourceRevoked
                                 : AdmissionFallbackReason::SourceInvalid;
+                        if (look_again_for_source(request)) {
+                            admission_decision_.reset();
+                            return true;
+                        }
                     }
                     ++decision.current;
                     continue;
@@ -4342,8 +4413,44 @@ private:
         // let it go, and writing it back would only evict another image, which would then be
         // written back in turn.
         std::vector<Checkpoint> dropped;
+        // The points of an image the writer had no room for, or did not take: not sized or copied
+        // out again before `retry_at` while the continuation is still at them.
+        std::vector<Checkpoint> refused;
+        StoreWrite refused_as = StoreWrite::Idle;
+        Clock::time_point retry_at{};
         Clock::time_point last_used{};
     };
+
+    // How long a continuation the writer refused is left alone (OwnerMark::refused). Sizing one
+    // costs the worker its image's header (megabytes for a deep session), and one that was copied
+    // out and not taken cost it the whole image.
+    static constexpr std::chrono::seconds kRefusedWriteBackoff{4};
+    // A background copy runs on the worker with every lane waiting. While requests run, the next
+    // one starts no sooner than this many times the last one's duration after it, so such copies
+    // never take more than a fifth of the worker's time however slow the host is.
+    static constexpr int kBackgroundCopyRest = 4;
+
+    static void refuse_store_write(OwnerMark& entry, std::span<const Checkpoint> points, StoreWrite kind,
+                                   Clock::time_point retry_at) {
+        entry.refused.assign(points.begin(), points.end());
+        entry.refused_as = kind;
+        entry.retry_at   = retry_at;
+    }
+
+    [[nodiscard]] static bool store_write_refused(const OwnerMark& entry, std::span<const Checkpoint> points,
+                                                  StoreWrite kind, Clock::time_point now) {
+        return now < entry.retry_at && store_refusal_applies(entry.refused_as, kind) &&
+               covers(entry.refused, points);
+    }
+
+    // When the next background copy may start, after one that began at `started`: at least `least`
+    // from now (not from its start, or a copy longer than the interval is followed by another at
+    // once), and longer while requests run (kBackgroundCopyRest).
+    [[nodiscard]] Clock::time_point after_background_copy(Clock::time_point started, std::chrono::seconds least) {
+        const auto finished = Clock::now();
+        const auto rest     = engine_busy() ? (finished - started) * kBackgroundCopyRest : Clock::duration{};
+        return finished + std::max<Clock::duration>(least, rest);
+    }
 
     [[nodiscard]] static bool covers(const std::vector<Checkpoint>& set,
                                      std::span<const Checkpoint> points) {
@@ -4549,6 +4656,186 @@ private:
         idle_writeback_open_ = false;
     }
 
+    // ---- streamed and budgeted store writes ----
+
+    // A stream read by the store: one piece at a time into one buffer (a chunk, or the image's
+    // header), so a write holds that and the stream's own staging, never the image. `stop` is asked
+    // before each piece; true abandons the write. A rewind makes the stream again from the cache
+    // (`make`), which is unchanged: the worker does nothing else meanwhile.
+    template <class Stream>
+    class StreamSource final : public ContextStore::Source {
+    public:
+        StreamSource(std::unique_ptr<Stream> stream, std::function<std::unique_ptr<Stream>()> make,
+                     const std::function<bool()>& stop)
+            : stream_(std::move(stream)), make_(std::move(make)), stop_(stop) {}
+        [[nodiscard]] std::uint64_t size() const override { return stream_->size(); }
+        [[nodiscard]] std::span<const std::uint8_t> next(std::size_t count) override {
+            if (!finishing_ && stop_ && stop_()) { throw ContextStore::Aborted(); }
+            buffer_.resize(count);
+            stream_->read(buffer_);
+            return buffer_;
+        }
+        // The store evicted images for this one: it is written to the end, a request waiting.
+        void finish() override { finishing_ = true; }
+        void rewind() override {
+            stream_.reset(); // its staging goes before the new stream's is made
+            stream_ = make_();
+            if (!stream_) { throw std::logic_error("a checkpoint image stream could not be made again"); }
+        }
+
+    private:
+        std::unique_ptr<Stream> stream_;
+        std::function<std::unique_ptr<Stream>()> make_;
+        const std::function<bool()>& stop_;
+        bool finishing_ = false;
+        std::vector<std::uint8_t> buffer_;
+    };
+
+    enum class Streamed : std::uint8_t { Unsupported, Stored, Abandoned, Failed };
+    // What a stream's `stop` stands for: a request arriving (counted as an abandoned write, tried
+    // again later) or a flush deadline (shutdown, an unload: not counted).
+    enum class StopReason : std::uint8_t { Request, Deadline };
+
+    // Whether this Program can stream its images (Program::stream_checkpoints; a null stream means
+    // it cannot for those points, and the image is copied out as before).
+    template <class Program, class Session>
+    static constexpr bool kStreamsImages =
+        requires(const Program& program, std::span<const Checkpoint> points, const Session& session,
+                 std::string_view binding) { program.stream_checkpoints(points, session, binding); };
+
+    // Writes the image of `points` straight from the cache to the store on this thread (see
+    // ContextStoreHooks::stream_put). `bytes` is the image's size when it was stored. Unsupported
+    // when the Program cannot stream or the store has no stream_put; then nothing was done.
+    template <class Program, class Session>
+    Streamed stream_to_store(Program& program, std::span<const Checkpoint> points, const Session& session,
+                             bool shared, const std::function<bool()>& stop, std::uint64_t& bytes,
+                             StopReason stop_reason = StopReason::Request) {
+        if constexpr (kStreamsImages<Program, Session>) {
+            if (!store_.stream_put) { return Streamed::Unsupported; }
+            auto stream = program.stream_checkpoints(points, session, store_.binding);
+            if (!stream) { return Streamed::Unsupported; } // this Program cannot stream these points
+            bytes       = stream->size();
+            const auto& endpoint = stream->keys.front();
+            ContextStore::Description description;
+            description.id = context_store_image_id(endpoint.digests, endpoint.frontier, endpoint.identity_tag, shared);
+            description.binding = store_.binding;
+            description.tokens  = stream->tokens;
+            description.shared  = shared;
+            description.session_key = stream->session_key;
+            description.checkpoints.reserve(stream->keys.size());
+            for (const auto& key : stream->keys) {
+                description.checkpoints.push_back(ContextStore::CheckpointKey{
+                    .frontier = key.frontier, .digests = key.digests, .identity_tag = key.identity_tag});
+            }
+            // Owned here: a rewind replaces the stream, and the store reads them after the write.
+            const std::vector<std::array<std::uint64_t, 2>> prefix_digests = std::move(stream->prefix_digests);
+            description.prefix_digests = prefix_digests;
+            std::vector<ContextStore::Region> regions;
+            regions.reserve(stream->regions.size());
+            for (const auto& region : stream->regions) {
+                regions.push_back({.offset = region.offset, .length = region.length});
+            }
+            using Stream = typename decltype(stream)::element_type;
+            StreamSource<Stream> source(
+                std::move(stream),
+                [&program, points, &session, this] { return program.stream_checkpoints(points, session, store_.binding); },
+                stop);
+            using Result = typename ContextStoreHooks::StreamResult;
+            switch (store_.stream_put(description, source, regions)) {
+            case Result::Stored: ++cumulative_stats_.context_store_streamed_writes; return Streamed::Stored;
+            case Result::Abandoned:
+                if (stop_reason == StopReason::Request) { ++cumulative_stats_.context_store_streams_abandoned; }
+                return Streamed::Abandoned;
+            case Result::Failed: return Streamed::Failed;
+            }
+            return Streamed::Failed;
+        } else {
+            (void)program, (void)points, (void)session, (void)shared, (void)stop, (void)bytes, (void)stop_reason;
+            return Streamed::Unsupported;
+        }
+    }
+
+    // Whether an image of `bytes` fits the background writer's RAM budget
+    // (ContextStoreHooks::may_buffer); a refusal is counted.
+    [[nodiscard]] bool writer_may_buffer(std::uint64_t bytes, StoreWrite kind) {
+        if (!store_.may_buffer || store_.may_buffer(bytes, kind)) { return true; }
+        // The buffer kept for the next read may be what is in the way.
+        ChargedBytes spare;
+        {
+            std::lock_guard lock(hydration_mutex_);
+            spare = std::exchange(hydration_spare_, {});
+        }
+        if (spare.capacity() != 0) {
+            spare = {};
+            if (store_.may_buffer(bytes, kind)) { return true; }
+        }
+        ++cumulative_stats_.context_store_buffer_refusals;
+        return false;
+    }
+
+    // The image of `points` copied out for the background writer, or nullopt when it would take
+    // the writer past its RAM budget: the image is sized before any of it is copied, from its
+    // stream or Program::checkpoint_image_bytes. (A Program with neither -- none has a context
+    // store -- is copied out, and the writer's queue applies the budget.)
+    template <class Program, class Session>
+    std::optional<CheckpointImage> export_for_writer(Program& program, std::span<const Checkpoint> points,
+                                                     const Session& session, StoreWrite kind) {
+        struct Dropped {
+            const std::function<void()>& tell;
+            int exceptions = std::uncaught_exceptions();
+            ~Dropped() {
+                if (tell && std::uncaught_exceptions() > exceptions) { tell(); }
+            }
+        } const dropped{store_.export_dropped};
+        if constexpr (kStreamsImages<Program, Session>) {
+            if (auto stream = program.stream_checkpoints(points, session, store_.binding)) {
+                if (!writer_may_buffer(stream->size(), kind)) { return std::nullopt; }
+                return stream->take(export_buffer());
+            }
+        }
+        if constexpr (requires { program.checkpoint_image_bytes(points, session, store_.binding); }) {
+            if (store_.may_buffer &&
+                !writer_may_buffer(program.checkpoint_image_bytes(points, session, store_.binding), kind)) {
+                return std::nullopt;
+            }
+        }
+        return program.export_checkpoints(points, session, store_.binding, export_buffer());
+    }
+
+    // Whether a request is queued or running: a background write waits for neither.
+    [[nodiscard]] bool engine_busy() {
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (!pending_.empty()) { return true; }
+        }
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (slots_[lane]) { return true; }
+        }
+        return false;
+    }
+
+    // Called at every worker boundary: the quiet period (ContextStoreHooks::quiet) restarts while
+    // the Engine has a request.
+    void note_busy() noexcept {
+        try {
+            if (engine_busy()) { last_busy_ = Clock::now(); }
+        } catch (...) {}
+    }
+
+    // Whether the Engine has run no request for ContextStoreHooks::quiet (always, without one).
+    [[nodiscard]] bool quiet_elapsed(Clock::time_point now) const noexcept {
+        if (store_.quiet.count() == 0) { return true; }
+        const Clock::time_point arrival{Clock::duration(last_arrival_.load(std::memory_order_relaxed))};
+        return now - std::max(last_busy_, arrival) >= store_.quiet;
+    }
+
+    // A streamed background write stops for a request (or shutdown), so it never delays one by
+    // more than the piece being written.
+    [[nodiscard]] bool request_waiting() {
+        std::lock_guard lock(queue_mutex_);
+        return stopping_ || !pending_.empty();
+    }
+
     // Writes at most one idle retained continuation to the store. Called by the worker between
     // units, never while a request waits for admission, binds, prefills or replays, so keeping
     // the store current does not delay a request already waiting; at least a second apart.
@@ -4594,8 +4881,14 @@ private:
                                     [&](const auto& owner) { return owner.token == entry.first; });
             });
             if (!idle_writes) { return; }
-            const typename ResourceManagement::RetainedOwner* chosen = nullptr;
-            std::uint32_t chosen_depth                                = 0;
+            // --context-store-quiet-seconds: nothing in the background until the server has been
+            // quiet that long (a flush, an unload or shutdown, writes regardless).
+            if (!flushing && !quiet_elapsed(now)) { return; }
+            struct Unsaved {
+                const typename ResourceManagement::RetainedOwner* owner;
+                std::uint32_t depth;
+            };
+            std::vector<Unsaved> unsaved;
             for (const auto& owner : owners) {
                 if (owner.active) { continue; }
                 auto& entry = mark(owner.token);
@@ -4607,26 +4900,67 @@ private:
                 for (const auto point : owner.points) {
                     depth = std::max(depth, program.checkpoint_metadata(point).frontier);
                 }
-                // The deepest first: it is the most expensive to lose.
-                if (chosen && depth <= chosen_depth) { continue; }
-                chosen       = &owner;
-                chosen_depth = depth;
+                unsaved.push_back({&owner, depth});
             }
-            if (!chosen) { return; }
-            const auto started = Clock::now();
-            auto image       = program.export_checkpoints(chosen->points, chosen->session,
-                                                              store_.binding, export_buffer());
-            cumulative_stats_.context_store_idle_export_seconds +=
-                std::chrono::duration<double>(Clock::now() - started).count();
-            const auto bytes = image.bytes.size();
-            if (store_.sink(std::move(image))) {
+            // The deepest first: it is the most expensive to lose. One the writer has no room for
+            // does not hold back the shorter ones behind it.
+            std::stable_sort(unsaved.begin(), unsaved.end(),
+                             [](const auto& a, const auto& b) { return a.depth > b.depth; });
+            for (const auto& candidate : unsaved) {
+                if (write_idle_session(program, *candidate.owner, flushing)) { return; }
+            }
+        } catch (...) { next_persist_scan_ = Clock::now() + std::chrono::seconds(4); }
+    }
+
+    // One continuation of persist_idle_session's scan. False when the writer has no room for it, so
+    // the scan goes on to the next; true ends the scan, `next_persist_scan_` set.
+    template <class Program, class Owner>
+    [[nodiscard]] bool write_idle_session(Program& program, const Owner& owner, bool flushing) {
+        const auto started = Clock::now();
+        const auto* chosen = &owner;
+        if (!engine_busy()) {
+            // Nothing to run: write it from the cache a chunk at a time, stopping for a
+            // request. A flush writes to the end: it is the session's last chance.
+            const std::function<bool()> stop = [&] { return !flushing && request_waiting(); };
+            std::uint64_t bytes = 0;
+            switch (stream_to_store(program, chosen->points, chosen->session, false, stop, bytes)) {
+            case Streamed::Stored:
+                cumulative_stats_.context_store_idle_export_seconds +=
+                    std::chrono::duration<double>(Clock::now() - started).count();
                 record_stored(chosen->token, chosen->points, bytes);
                 ++cumulative_stats_.context_store_idle_writes;
-            } else {
-                // The write queue is full: try again later, not on every unit.
-                next_persist_scan_ = now + std::chrono::seconds(4);
+                return true;
+            case Streamed::Abandoned: return true; // tried again once the Engine is idle
+            case Streamed::Failed: next_persist_scan_ = Clock::now() + std::chrono::seconds(30); return true;
+            case Streamed::Unsupported: break;
             }
-        } catch (...) { next_persist_scan_ = now + std::chrono::seconds(4); }
+        }
+        // Quiet mode copies nothing out while a request runs (a Program that cannot stream is
+        // copied out once the Engine is quiet, within the writer's budget).
+        if (store_.quiet.count() > 0 && !flushing && engine_busy()) { return true; }
+        auto& entry = mark(chosen->token);
+        if (!flushing && store_write_refused(entry, chosen->points, StoreWrite::Idle, started)) { return false; }
+        auto exported = export_for_writer(program, chosen->points, chosen->session, StoreWrite::Idle);
+        cumulative_stats_.context_store_idle_export_seconds +=
+            std::chrono::duration<double>(Clock::now() - started).count();
+        if (!exported) {
+            // No room in the writer: streamed once the Engine is idle, if this Program can.
+            refuse_store_write(entry, chosen->points, StoreWrite::Idle, Clock::now() + kRefusedWriteBackoff);
+            return false;
+        }
+        auto image       = std::move(*exported);
+        const auto bytes = image.bytes.size();
+        if (store_.sink(std::move(image))) {
+            record_stored(chosen->token, chosen->points, bytes);
+            ++cumulative_stats_.context_store_idle_writes;
+            next_persist_scan_ = after_background_copy(started, std::chrono::seconds(1));
+        } else {
+            // Not taken after all (shutting down, a flush counting): the copy is not repeated
+            // at once.
+            refuse_store_write(entry, chosen->points, StoreWrite::Idle, Clock::now() + kRefusedWriteBackoff);
+            next_persist_scan_ = after_background_copy(started, kRefusedWriteBackoff);
+        }
+        return true;
     }
 
     // Extra reclaim rounds a hydration import may take when free Host bytes are split too finely
@@ -4713,12 +5047,42 @@ private:
         const auto now = Clock::now();
         if (now < next_shared_scan_) { return; }
         next_shared_scan_ = now + kSharedPrefixRescan;
+        if (!quiet_elapsed(now)) { return; }
         try {
             auto& program = *instance_.program;
             if (program.has_context_transaction() || (store_.ready && !store_.ready())) { return; }
+            if (!engine_busy()) {
+                // Nothing to run: the first prefix the store lacks is written from the cache.
+                for (const auto handle : unstored_shared(program)) {
+                    if (const auto bytes = stored_shared_image(program, handle)) {
+                        shared_stored_.emplace_back(handle, *bytes);
+                        continue;
+                    }
+                    const auto started = Clock::now();
+                    std::uint64_t bytes = 0;
+                    const std::function<bool()> stop = [&] { return request_waiting(); };
+                    using SessionOf = std::remove_cvref_t<
+                        decltype(std::declval<typename ResourceManagement::RetainedOwner>().session)>;
+                    const auto result =
+                        stream_to_store(program, std::span<const Checkpoint>(&handle, 1), SessionOf{}, true, stop, bytes);
+                    if (result == Streamed::Unsupported) { break; }
+                    cumulative_stats_.context_store_shared_export_seconds +=
+                        std::chrono::duration<double>(Clock::now() - started).count();
+                    if (result == Streamed::Stored) {
+                        shared_stored_.emplace_back(handle, bytes);
+                        ++cumulative_stats_.context_store_shared_writes;
+                    } else if (result == Streamed::Failed) {
+                        next_shared_scan_ = now + kSharedPrefixBackoff;
+                    }
+                    return; // one a scan, as below
+                }
+            }
+            // Quiet mode copies nothing out while a request runs.
+            if (store_.quiet.count() > 0 && engine_busy()) { return; }
             // The fault isolation lives in scan_shared_prefixes (shared_prefix_scan.h), which is
             // tested without a device.
-            next_shared_scan_ = now + scan_shared_prefixes(
+            const auto scan_started = Clock::now();
+            const auto delay = scan_shared_prefixes(
                 unstored_shared(program),
                 [&](const Checkpoint handle) {
                     // A prefix captured again after an eviction has the key of the image the
@@ -4730,17 +5094,22 @@ private:
                 },
                 [&](const Checkpoint handle) {
                     const auto started = Clock::now();
-                    auto image = program.export_checkpoints({&handle, 1}, std::nullopt,
-                                                            store_.binding, export_buffer());
+                    using SessionOf = std::remove_cvref_t<
+                        decltype(std::declval<typename ResourceManagement::RetainedOwner>().session)>;
+                    auto image = export_for_writer(program, std::span<const Checkpoint>(&handle, 1), SessionOf{},
+                                                   StoreWrite::SharedPrefix);
                     cumulative_stats_.context_store_shared_export_seconds +=
                         std::chrono::duration<double>(Clock::now() - started).count();
-                    return image;
+                    // Over the writer's budget: a failed scan, backed off and tried again.
+                    if (!image) { throw std::runtime_error("context store writer budget"); }
+                    return std::move(*image);
                 },
                 [&](CheckpointImage&& image) { return store_.shared_sink(std::move(image)); },
                 [&](const Checkpoint handle, const std::size_t bytes) {
                     shared_stored_.emplace_back(handle, bytes);
                     ++cumulative_stats_.context_store_shared_writes;
                 });
+            next_shared_scan_ = after_background_copy(scan_started, delay);
         } catch (...) { next_shared_scan_ = now + kSharedPrefixBackoff; }
     }
 
@@ -4753,21 +5122,33 @@ private:
     // points are released and the next turn prefills.
     void write_on_evict(std::span<const typename ResourceManagement::RetainedOwner> owners) noexcept {
         if (!store_.evict_sink) { return; }
+        // Quiet mode writes nothing while requests run; an evicted conversation is recomputed.
+        if (store_.quiet.count() > 0) { return; }
         auto& program = *instance_.program;
         if (program.has_context_transaction()) { return; }
         (void)forget_failed_store_writes();
         forget_removed_store_images();
         for (const auto& owner : owners) {
             try {
-                if (settled(mark(owner.token), owner.points)) { continue; }
+                auto& entry        = mark(owner.token);
                 const auto started = Clock::now();
-                auto image = program.export_checkpoints(owner.points, owner.session, store_.binding, export_buffer());
+                // A reclaim releases a session's points over several steps and offers it here at
+                // each: one the writer just refused is not sized or copied out again every time.
+                if (settled(entry, owner.points) || store_write_refused(entry, owner.points, StoreWrite::Eviction, started)) { continue; }
+                auto exported = export_for_writer(program, owner.points, owner.session, StoreWrite::Eviction);
+                if (!exported) { // no room in the writer: recomputed if it comes back
+                    refuse_store_write(entry, owner.points, StoreWrite::Eviction, Clock::now() + std::chrono::seconds(1));
+                    continue;
+                }
+                auto image       = std::move(*exported);
                 const auto bytes = image.bytes.size();
                 cumulative_stats_.context_store_eviction_export_seconds +=
                     std::chrono::duration<double>(Clock::now() - started).count();
                 if (store_.evict_sink(std::move(image))) {
                     record_stored(owner.token, owner.points, bytes);
                     ++cumulative_stats_.context_store_eviction_writes;
+                } else {
+                    refuse_store_write(entry, owner.points, StoreWrite::Eviction, Clock::now() + kRefusedWriteBackoff);
                 }
             } catch (...) {}
         }
@@ -4776,7 +5157,12 @@ private:
     struct HydrationTask {
         std::shared_ptr<Request> request;
         std::string id;
-        std::optional<std::vector<std::uint8_t>> bytes;
+        std::optional<ChargedBytes> bytes;
+        // The image's size, charged to the store's memory before it is read, and until when that
+        // may be waited for: the prefill the read saves. `no_memory`: it never got it.
+        std::uint64_t image_bytes = 0;
+        Clock::time_point memory_deadline{};
+        bool no_memory = false;
         // Wall time of the store read, for the cost model's read rate.
         std::uint64_t read_ns = 0;
         // What the read downloaded from the bucket first, and how long the download alone took.
@@ -4800,7 +5186,20 @@ private:
         Clock::time_point lookup_asked{};
         // Wanted images the index held after the lookup.
         std::size_t lookup_found = 0;
+        // Parked for Host room (parked_hydrations_): when the import is tried again.
+        Clock::time_point retry_at{};
+        std::optional<Clock::time_point> parked_at;
+        // Host bytes the import takes, once known (0: not yet). Finding out reads the whole image to
+        // verify it, on the worker: hundreds of ms for a deep session, so not at every try.
+        std::size_t host_bytes = 0;
     };
+
+    // How often a parked import is tried again: a try ranks the whole Host tier on the worker.
+    static constexpr auto kParkedHydrationRetry = std::chrono::milliseconds(500);
+
+    // How often a request consults the store again after losing what it was to resume from. Reading a
+    // session back costs the disk; the prefill it replaces costs every lane minutes.
+    static constexpr std::uint32_t kMaximumStoreRereads = 8;
 
     // A request that would prefill for less than this does not wait for a bucket listing.
     static constexpr auto kStoreLookupMinimumPrefill = std::chrono::seconds(2);
@@ -4815,6 +5214,22 @@ private:
         return ns >= static_cast<double>(UINT64_MAX) ? UINT64_MAX : static_cast<std::uint64_t>(ns);
     }
 
+    // Reading a stored image of `image_bytes` and binding its checkpoint at `frontier`. The upload
+    // is priced on what admission copies for that checkpoint once it is imported (a Program's
+    // stored_checkpoint_transfers: its State image and KV pages up to the frontier), not on the
+    // whole image, which can hold several checkpoints. That is an estimate: the import decides the
+    // Host placement, so a fragmented Host tier can split the pages into more copies than it says.
+    // A Program without the query prices the whole image as one copy.
+    [[nodiscard]] std::uint64_t stored_restore_ns(std::uint64_t image_bytes, std::uint32_t frontier) const {
+        const auto& program = *instance_.program;
+        if constexpr (requires { program.stored_checkpoint_transfers(frontier); }) {
+            const auto upload = program.stored_checkpoint_transfers(frontier);
+            return resources_.store_restore_ns(image_bytes, upload);
+        } else {
+            return resources_.store_restore_ns(image_bytes);
+        }
+    }
+
     // Before admission: when the store holds a checkpoint of this very prompt deeper than anything
     // the cache offers, and reading it back, copying it to the device and prefilling the rest is
     // cheaper than the best source the cache offers (the cost model prices all three), read it
@@ -4822,12 +5237,11 @@ private:
     // is then not offered for admission until the read settles or its deadline passes.
     bool start_hydration(const std::shared_ptr<Request>& request,
                          std::span<const typename ResourceManagement::SourceChoice> sources) {
-        if (store_.store == nullptr || request->store_probed || !request->base_plan ||
+        if (store_.store == nullptr || !request->base_plan ||
             !request->options.execution.allow_prefix_reuse ||
             store_.hydration_budget.count() <= 0) {
             return false;
         }
-        request->store_probed = true;
         std::uint32_t resident = 0;
         // Sources are ranked cheapest first; the root is always among them.
         std::uint64_t best_cost = UINT64_MAX;
@@ -4835,6 +5249,16 @@ private:
             resident  = std::max(resident, choice.source.reused_tokens);
             best_cost = std::min(best_cost, resources_.source_cost_ns(choice.source));
         }
+        if (request->store_probed) {
+            // Consulted before. Once is enough while the cache still has what it had then.
+            if (resident >= request->store_covered || request->store_rereads >= kMaximumStoreRereads ||
+                request->store_waited >= store_.hydration_budget) {
+                return false;
+            }
+            consult_store_again(*request);
+        }
+        request->store_probed  = true;
+        request->store_covered = resident;
         const auto& base         = *request->base_plan;
         const auto prompt_tokens = base.summary().prompt_tokens;
         // The prefill this request faces from what is resident.
@@ -4847,7 +5271,8 @@ private:
         // left before its own deadline.
         const auto now     = Clock::now();
         const auto left    = std::max<Clock::duration>(request->deadline - now, Clock::duration::zero());
-        const auto wait    = std::min<Clock::duration>(store_.hydration_budget, left);
+        const auto wait    = std::min<Clock::duration>(
+            std::max<Clock::duration>(store_.hydration_budget - request->store_waited, Clock::duration::zero()), left);
         const auto wait_ns = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(wait).count());
         std::string best_id;
@@ -4858,20 +5283,38 @@ private:
             // The binding does not include the context length: an image deeper than this Engine's
             // context could never be restored, and reading it would only cost time
             // (for_each_stored_match leaves it out).
+            const auto consider = [&](const std::string& id, std::uint64_t image_bytes,
+                                      std::uint64_t fetch_bytes, std::uint32_t frontier) {
+                if (frontier <= resident) { return; }
+                const auto restore = stored_restore_ns(image_bytes, frontier);
+                if (restore >= best_cost) { return; }
+                const auto prefill = resources_.prefill_ns(
+                    instance_.program->prefill_work(base, frontier, prompt_tokens));
+                const auto cost = prefill > UINT64_MAX - restore ? UINT64_MAX : restore + prefill;
+                if (cost >= best_cost) { return; }
+                best_id       = id;
+                best_frontier = frontier;
+                best_bytes    = image_bytes;
+                best_fetch    = fetch_bytes;
+                best_cost     = cost;
+            };
+            // What the writer still holds first: an image it stores in between is found below.
+            if (store_.for_each_queued && store_.read_queued) {
+                store_.for_each_queued([&](const std::string& id, const CheckpointImage& image) {
+                    if (image.tokens > max_context_) { return; }
+                    for (const auto& key : image.keys) {
+                        if (key.frontier > prompt_tokens) { continue; }
+                        const auto mine = base.prefix_shortlist_key(key.frontier);
+                        if (mine && mine->digests == key.digests && mine->identity_tag == key.identity_tag) {
+                            consider(id, image.bytes.size(), 0, key.frontier);
+                        }
+                    }
+                });
+            }
             for_each_stored_match(base, [&](const ContextStore::Info& info,
                                             const ContextStore::CheckpointKey& key) {
                 if (info.fetch_bytes > 0 && remote_fetch_ns(info.fetch_bytes) >= wait_ns) { return; }
-                const auto restore = resources_.store_restore_ns(info.image_bytes);
-                if (restore >= best_cost || key.frontier <= resident) { return; }
-                const auto prefill = resources_.prefill_ns(
-                    instance_.program->prefill_work(base, key.frontier, prompt_tokens));
-                const auto cost = prefill > UINT64_MAX - restore ? UINT64_MAX : restore + prefill;
-                if (cost >= best_cost) { return; }
-                best_id       = info.id;
-                best_frontier = key.frontier;
-                best_bytes    = info.image_bytes;
-                best_fetch    = info.fetch_bytes;
-                best_cost     = cost;
+                consider(info.id, info.image_bytes, info.fetch_bytes, key.frontier);
             });
         } catch (...) { return false; }
         if (best_id.empty()) {
@@ -4919,7 +5362,7 @@ private:
         request->hydration_frontier      = best_frontier;
         request->hydration_reuse_before  = resident;
         request->hydration_started       = now;
-        request->hydration_deadline      = std::min(request->deadline, now + store_.hydration_budget);
+        request->hydration_deadline      = now + wait;
         request->hydration_id            = best_id;
         request->hydration_bytes         = best_bytes;
         request->hydration_fetch_bytes   = best_fetch;
@@ -4929,9 +5372,34 @@ private:
             task.request  = request;
             task.id       = std::move(best_id);
             task.deadline = request->hydration_deadline;
+            task.image_bytes     = best_bytes;
+            task.memory_deadline = now + std::chrono::nanoseconds(static_cast<std::int64_t>(
+                                             std::min<std::uint64_t>(full_prefill, wait_ns)));
             hydration_queue_.push_back(std::move(task));
         }
         hydration_cv_.notify_all();
+        return true;
+    }
+
+    // One of the request's kMaximumStoreRereads: the store is consulted as if for the first time.
+    void consult_store_again(Request& request) {
+        ++request.store_rereads;
+        request.store_probed = false;
+        if (std::exchange(request.hydrated, false)) {
+            count_hydration_failure(request, ContextStoreHydrationFailure::UnusedAtAdmission);
+        }
+    }
+
+    // The source a request was being admitted from is gone. Rather than fall back to a shallower one
+    // it is offered again, and start_hydration consults the store afresh.
+    [[nodiscard]] bool look_again_for_source(const std::shared_ptr<Request>& request) {
+        if (store_.store == nullptr || !request->store_probed ||
+            request->store_rereads >= kMaximumStoreRereads || request->store_waited >= store_.hydration_budget) {
+            return false;
+        }
+        consult_store_again(*request);
+        request->admission_generation = 0;
+        request_admission_check();
         return true;
     }
 
@@ -4957,7 +5425,7 @@ private:
         const bool reads = &queue == &hydration_queue_; // the other reader only looks the bucket up
         for (;;) {
             HydrationTask task;
-            std::vector<std::uint8_t> reuse; // the buffer this read goes into
+            ChargedBytes reuse; // the buffer this read goes into
             {
                 std::unique_lock lock(hydration_mutex_);
                 const auto woken = [&] { return hydration_stop_ || !queue.empty(); };
@@ -4965,9 +5433,9 @@ private:
                 // before waiting on, outside the lock. A spare the worker hands back while this
                 // waits wakes it to start that timer.
                 for (;;) {
-                    while (reads && !woken() && !hydration_spare_.empty()) {
+                    while (reads && !woken() && hydration_spare_.capacity() != 0) {
                         if (!hydration_cv_.wait_for(lock, kSpareReadBufferIdle, woken)) {
-                            std::vector<std::uint8_t> released = std::exchange(hydration_spare_, {});
+                            ChargedBytes released = std::exchange(hydration_spare_, {});
                             lock.unlock();
                             released = {};
                             lock.lock();
@@ -4975,7 +5443,7 @@ private:
                     }
                     if (woken()) { break; }
                     hydration_cv_.wait(lock, [&] {
-                        return woken() || (reads && !hydration_spare_.empty());
+                        return woken() || (reads && hydration_spare_.capacity() != 0);
                     });
                 }
                 if (hydration_stop_) { return; }
@@ -5008,8 +5476,26 @@ private:
                             std::lock_guard lock(hydration_mutex_);
                             reuse = std::exchange(hydration_spare_, {});
                         }
-                        task.bytes = store_.store->load(task.id, false, &task.fetch, task.deadline,
-                                                        std::move(reuse));
+                        StoreMemory::Charge scratch; // what a download holds besides the image
+                        if (charge_read(task, reuse, scratch)) {
+                            reuse.bytes.reserve(static_cast<std::size_t>(task.image_bytes)); // no more than was charged
+                            if (!store_.read_queued || !store_.read_queued(task.id, reuse.bytes)) {
+                                auto loaded = store_.store->load(task.id, false, &task.fetch, task.deadline,
+                                                                 std::move(reuse.bytes));
+                                reuse.bytes = {};
+                                if (loaded) { reuse.bytes = std::move(*loaded); }
+                            }
+                            scratch = {};
+                            reuse.charge.arrived();
+                            if (!reuse.bytes.empty()) {
+                                if (charge_covers(reuse)) {
+                                    task.bytes = std::exchange(reuse, {});
+                                } else {
+                                    task.no_memory = true; // reading it again would end the same way
+                                }
+                            }
+                        }
+                        reuse = {};
                     }
                 } catch (...) { task.bytes.reset(); }
                 task.read_ns = static_cast<std::uint64_t>(
@@ -5025,6 +5511,59 @@ private:
             }
             queue_cv_.notify_all();
         }
+    }
+
+    // Whether what was read is charged for: an image larger than its description said, or an
+    // allocation larger than asked, is charged again as it is, or not kept.
+    [[nodiscard]] bool charge_covers(ChargedBytes& buffer) {
+        if (!store_.memory || buffer.capacity() <= buffer.charge.bytes()) { return true; }
+        buffer.charge = {};
+        auto charge   = store_.memory->charge(buffer.capacity());
+        if (!charge) { return false; }
+        buffer.charge = std::move(*charge);
+        buffer.charge.arrived();
+        return true;
+    }
+
+    // Has `buffer` hold the memory the task's image needs: the spare it was handed when that is
+    // large enough, or else a charge for a new one. `scratch`: the charge for what a download takes
+    // besides. Both are waited for while others hold the memory (the writer gives its own back
+    // within seconds). On the reader's thread.
+    [[nodiscard]] bool charge_read(HydrationTask& task, ChargedBytes& buffer, StoreMemory::Charge& scratch) {
+        if (!store_.memory) { return true; }
+        const std::uint64_t download = store_.store->load_scratch_bytes(task.image_bytes);
+        const auto holds_image       = [&](const ChargedBytes& held) {
+            return held.capacity() >= task.image_bytes && held.charge.bytes() >= task.image_bytes;
+        };
+        if (!holds_image(buffer)) { buffer = {}; }
+        for (bool asked = false; store_.memory->admits(task.image_bytes + download);) {
+            const bool ready = holds_image(buffer);
+            if (ready && download == 0) { return true; }
+            if (auto charge = store_.memory->charge(download + (ready ? 0 : task.image_bytes))) {
+                if (!ready) { buffer.charge = charge->split(task.image_bytes); }
+                scratch = std::move(*charge);
+                return true;
+            }
+            if (!std::exchange(asked, true) && store_.release_export_buffer) {
+                store_.release_export_buffer();
+                continue;
+            }
+            std::unique_lock lock(hydration_mutex_);
+            // A buffer the worker handed back meanwhile serves this read, or is in its way.
+            if (hydration_spare_.capacity() != 0) {
+                ChargedBytes spare = std::exchange(hydration_spare_, {});
+                lock.unlock();
+                if (!ready && holds_image(spare)) { buffer = std::move(spare); }
+                continue;
+            }
+            if (Clock::now() >= std::min(task.deadline, task.memory_deadline) ||
+                hydration_cv_.wait_for(lock, kReadMemoryRetry, [&] { return hydration_stop_; })) {
+                break;
+            }
+        }
+        buffer         = {};
+        task.no_memory = true;
+        return false;
     }
 
     void stop_hydration_reader() noexcept {
@@ -5061,10 +5600,15 @@ private:
     void finish_hydration(const std::shared_ptr<Request>& request,
                           std::optional<ContextStoreHydrationFailure> failure) {
         request->hydrating = false;
+        request->store_waited += Clock::now() - request->hydration_started;
         request->hydration_wait_seconds =
             std::chrono::duration<double>(Clock::now() - request->hydration_started).count();
         cumulative_stats_.context_store_hydration_seconds += request->hydration_wait_seconds;
-        if (failure) { count_hydration_failure(*request, *failure); }
+        if (failure) {
+            count_hydration_failure(*request, *failure);
+        } else {
+            request->store_covered = std::max(request->store_covered, request->hydration_frontier);
+        }
         request->admission_generation = 0;
         request_admission_check();
     }
@@ -5089,13 +5633,13 @@ private:
     // Imports a read-back image for a waiting request as Host-resident checkpoints, making room in
     // the Host tier under optional-write rights (never revoking another request's waiting source),
     // and protects the restored source for the request until it is admitted. Nullopt on success,
-    // otherwise why it did not.
+    // otherwise why it did not. `needed`: HydrationTask::host_bytes, filled in when 0.
     std::optional<ContextStoreHydrationFailure>
     import_for_request(const std::shared_ptr<Request>& request,
-                       std::span<const std::uint8_t> image, const std::string& id) {
-        using Failure     = ContextStoreHydrationFailure;
-        auto& program     = *instance_.program;
-        const auto needed = program.checkpoint_image_host_bytes(image, store_.binding);
+                       std::span<const std::uint8_t> image, const std::string& id, std::size_t& needed) {
+        using Failure = ContextStoreHydrationFailure;
+        auto& program = *instance_.program;
+        if (needed == 0) { needed = program.checkpoint_image_host_bytes(image, store_.binding); }
         auto usage        = program.physical_usage();
         if (needed > usage.capacity.host_bytes) { return Failure::HostCapacity; }
         if (needed > usage.capacity.host_bytes - usage.occupied.host_bytes) {
@@ -5188,7 +5732,7 @@ private:
             EngineCore& core;
             std::deque<HydrationTask>& tasks;
             ~Recycle() {
-                std::vector<std::uint8_t>* largest = nullptr;
+                ChargedBytes* largest = nullptr;
                 for (auto& task : tasks) {
                     if (task.bytes && task.bytes->capacity() <= kMaximumSpareReadBytes &&
                         (largest == nullptr || task.bytes->capacity() > largest->capacity())) {
@@ -5213,12 +5757,7 @@ private:
                 observe_remote_fetch(task.fetch.fetched_bytes, task.fetch.fetch_ns);
             }
             if (!request->hydrating) { continue; } // gave up at its deadline
-            bool waiting = false;
-            {
-                std::lock_guard lock(queue_mutex_);
-                waiting = std::find(pending_.begin(), pending_.end(), request) != pending_.end();
-            }
-            if (!waiting) {
+            if (!awaiting_admission(request)) {
                 // Cancelled or failed meanwhile: settle nothing for it, lookup or read.
                 request->hydrating    = false;
                 request->store_lookup = false;
@@ -5245,19 +5784,21 @@ private:
             // A read that ran out of time (queued past the deadline, or the download stopped at
             // it) is not the image's fault: the same image may be read in time later.
             std::optional<Failure> failure =
-                task.expired || task.fetch.expired ? Failure::Deadline : Failure::LoadMiss;
+                task.no_memory                       ? Failure::HostCapacity
+                : task.expired || task.fetch.expired ? Failure::Deadline
+                                                     : Failure::LoadMiss;
             if (task.bytes) {
                 const auto started = Clock::now();
                 // An import that throws gives up only this hydration: the request prefills.
                 try {
-                    failure = import_for_request(request, *task.bytes, task.id);
+                    failure = import_for_request(request, task.bytes->bytes, task.id, task.host_bytes);
                 } catch (const std::invalid_argument&) {
                     failure = Failure::InvalidImage;
                 } catch (...) { failure = Failure::Exception; }
                 if (!failure) {
                     // The fetch taught the fetch rate above; the rest of the read (the local
                     // files read, verified and reassembled) and the import teach the disk's.
-                    observe_store_read(task.bytes->size(),
+                    observe_store_read(task.bytes->bytes.size(),
                                        task.read_ns - std::min(task.read_ns, task.fetch.fetch_ns) +
                                            static_cast<std::uint64_t>(
                                                std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -5265,8 +5806,15 @@ private:
                                                    .count()));
                 }
             }
+            if (failure == Failure::HostCapacity && !task.no_memory && park_hydration(task)) { continue; }
             finish_hydration(request, failure);
+            // The image was there when the request chose it. Most likely the conversation's newer
+            // one replaced it since, so look again rather than prefill what is still stored.
+            if (failure == Failure::LoadMiss && request->store_rereads < kMaximumStoreRereads) {
+                consult_store_again(*request);
+            }
         }
+        retry_parked_hydration();
         const auto now = Clock::now();
         std::vector<std::shared_ptr<Request>> expired;
         {
@@ -5281,9 +5829,142 @@ private:
             if (request->store_lookup) {
                 finish_store_lookup(request, false);
             } else {
-                finish_hydration(request, ContextStoreHydrationFailure::Deadline);
+                const auto parked = std::find_if(parked_hydrations_.begin(), parked_hydrations_.end(),
+                                                 [&](const auto& task) { return task.request == request; });
+                const bool no_room = parked != parked_hydrations_.end();
+                if (no_room) { drop_parked_hydration(parked); }
+                finish_hydration(request, no_room ? ContextStoreHydrationFailure::HostCapacity
+                                                  : ContextStoreHydrationFailure::Deadline);
             }
         }
+    }
+
+    [[nodiscard]] bool awaiting_admission(const std::shared_ptr<Request>& request) {
+        std::lock_guard lock(queue_mutex_);
+        return std::find(pending_.begin(), pending_.end(), request) != pending_.end();
+    }
+
+    // Whether Host bytes other requests hold may still be given back: one is running or paused, or
+    // is queued for admission (its source is protected until then) and not itself waiting here.
+    [[nodiscard]] bool host_room_may_appear() {
+        if (materializing_.has_value() || !paused_.empty()) { return true; }
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            if (slots_[lane]) { return true; }
+        }
+        std::lock_guard lock(queue_mutex_);
+        return std::any_of(pending_.begin(), pending_.end(),
+                           [](const auto& other) { return !other->hydrating; });
+    }
+
+    // The image was read, but other requests hold the Host room it needs. Prefilling instead would
+    // take the GPU from every lane for as long as the whole conversation takes (four minutes for
+    // 237K tokens on an RTX 3090) when the room is often back within seconds, so the request goes
+    // on waiting while the others run: at most as long as that prefill would take
+    // (parked_long_enough), within the wait it already had. False when waiting cannot help: the tier is too small for the image, or
+    // nothing is left to give room back.
+    [[nodiscard]] bool park_hydration(HydrationTask& task) {
+        auto& program       = *instance_.program;
+        const auto& request = task.request;
+        try {
+            if (task.host_bytes > program.physical_usage().capacity.host_bytes || !host_room_may_appear()) {
+                return false;
+            }
+            const auto now     = Clock::now();
+            HydrationTask parked;
+            parked.request  = request;
+            parked.id       = task.id;
+            parked.retry_at = now + kParkedHydrationRetry;
+            parked.host_bytes = task.host_bytes;
+            parked.image_bytes = task.image_bytes;
+            parked.parked_at  = task.parked_at.value_or(now);
+            parked_hydrations_.push_back(std::move(parked));
+            // Images are gigabytes of RAM: only the first in line keeps its own, the others are
+            // read again when their turn comes.
+            if (parked_hydrations_.size() == 1) { parked_hydrations_.front().bytes = std::exchange(task.bytes, {}); }
+            return true;
+        } catch (...) { return false; }
+    }
+
+    // Whether a request has waited for Host room as long as it would take to prefill instead, from
+    // what the cache offers it now: what it offered when the wait began may be gone since.
+    [[nodiscard]] bool parked_long_enough(const HydrationTask& task, Clock::time_point now) {
+        const auto& request = task.request;
+        std::uint32_t resident = 0;
+        for (const auto& choice :
+             resources_.candidates(*instance_.program, *request->base_plan, UINT32_MAX, std::nullopt,
+                                   request->id, request->publication_order)) {
+            resident = std::max(resident, choice.source.reused_tokens);
+        }
+        const auto prefill = resources_.prefill_ns(instance_.program->prefill_work(
+            *request->base_plan, resident, request->base_plan->summary().prompt_tokens));
+        const auto waited = std::chrono::duration_cast<std::chrono::nanoseconds>(now - *task.parked_at).count();
+        return static_cast<std::uint64_t>(std::max<std::int64_t>(waited, 0)) >= prefill;
+    }
+
+    // Tries the first parked import again, or has its image read again first.
+    void retry_parked_hydration() {
+        for (auto it = parked_hydrations_.begin(); it != parked_hydrations_.end();) {
+            const bool gone = !it->request->hydrating || !awaiting_admission(it->request);
+            if (gone) { it->request->hydrating = false; }
+            it = gone ? drop_parked_hydration(it) : std::next(it);
+        }
+        if (parked_hydrations_.empty() || instance_.program->has_context_transaction()) { return; }
+        const auto first   = parked_hydrations_.begin();
+        const auto request = first->request;
+        const auto now     = Clock::now();
+        if (now < first->retry_at || now >= request->hydration_deadline) { return; }
+        if (parked_long_enough(*first, now)) {
+            drop_parked_hydration(first);
+            finish_hydration(request, ContextStoreHydrationFailure::HostCapacity);
+            return;
+        }
+        if (cache_covers_hydration(request)) {
+            drop_parked_hydration(first);
+            finish_hydration(request, std::nullopt);
+            return;
+        }
+        if (!first->bytes) {
+            HydrationTask again;
+            again.request  = request;
+            again.id       = first->id;
+            again.deadline = request->hydration_deadline;
+            again.host_bytes = first->host_bytes;
+            again.image_bytes     = first->image_bytes;
+            again.memory_deadline = request->hydration_deadline;
+            again.parked_at  = first->parked_at;
+            parked_hydrations_.erase(first);
+            {
+                std::lock_guard lock(hydration_mutex_);
+                hydration_queue_.push_back(std::move(again));
+            }
+            hydration_cv_.notify_all();
+            return;
+        }
+        std::optional<ContextStoreHydrationFailure> failure;
+        try {
+            failure = import_for_request(request, first->bytes->bytes, first->id, first->host_bytes);
+        } catch (...) { failure = ContextStoreHydrationFailure::Exception; }
+        if (failure == ContextStoreHydrationFailure::HostCapacity && host_room_may_appear()) {
+            first->retry_at = Clock::now() + kParkedHydrationRetry;
+            return;
+        }
+        drop_parked_hydration(first);
+        finish_hydration(request, failure);
+    }
+
+    // Forgets a parked import; its buffer goes back to the reader when it is the larger.
+    typename std::deque<HydrationTask>::iterator
+    drop_parked_hydration(typename std::deque<HydrationTask>::iterator parked) {
+        auto bytes = std::move(parked->bytes);
+        const auto next = parked_hydrations_.erase(parked);
+        if (bytes && bytes->capacity() <= kMaximumSpareReadBytes) {
+            {
+                std::lock_guard lock(hydration_mutex_);
+                if (bytes->capacity() > hydration_spare_.capacity()) { std::swap(hydration_spare_, *bytes); }
+            }
+            hydration_cv_.notify_all();
+        }
+        return next;
     }
 
     // Moves the download rate towards what one download achieved (half the way: it follows a
@@ -5313,6 +5994,23 @@ private:
         if (!state_snapshot_) {
             throw std::invalid_argument(
                 "model suspend is disabled; start the Engine with suspend enabled");
+        }
+    }
+
+    // Under the queue mutex: refuses a suspend (Overloaded) unless nothing is reserved, queued,
+    // admitted, paused or running and no context transaction is open.
+    void require_idle_for_suspend_locked() const {
+        // outstanding_ counts a request from the moment submit() reserves it, so one still
+        // preparing its prompt (not yet in pending_) also keeps the engine busy.
+        bool busy = outstanding_ != 0 || !pending_.empty() || materializing_.has_value() ||
+                    !paused_.empty() || context_owner_ != nullptr || !sibling_waits_.empty() ||
+                    admission_decision_.has_value() || instance_.program->has_context_transaction();
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            busy = busy || slots_[lane] != nullptr;
+        }
+        if (busy) {
+            throw RequestError(RequestErrorKind::Overloaded,
+                               "model suspend requires an idle engine");
         }
     }
 
@@ -5509,7 +6207,8 @@ private:
                     } else {
                         // A flush (set_store_flush) wakes it to write, then takes the branch above.
                         queue_cv_.wait(lock, [&] {
-                            return woken() || store_flush_.load(std::memory_order_acquire);
+                            return woken() || store_flush_.load(std::memory_order_acquire) ||
+                                   std::exchange(store_changed_, false);
                         });
                     }
                 }
@@ -5778,6 +6477,7 @@ private:
                     executed = true;
                 }
                 unit = "boundary";
+                note_busy();
                 persist_shared_prefix();
                 persist_idle_session();
                 start_idle_state_writeback();
@@ -5871,6 +6571,9 @@ private:
     Clock::time_point next_cache_maintenance_{};
 
     mutable std::mutex execution_mutex_;
+    // set_context_store attached a store (guarded by queue_mutex_): an idle worker waiting
+    // without a timeout looks again.
+    bool store_changed_ = false;
     // Summary-strategy reuse probes waiting for the worker (guarded by queue_mutex_).
     std::deque<std::shared_ptr<ReuseProbe>> probes_;
     // Set (under queue_mutex_) with every posted probe; serve_reuse_probes clears it.
@@ -5935,15 +6638,23 @@ private:
     std::uint64_t store_removals_seen_ = 0;
     std::uint64_t store_failures_seen_ = 0;
     Clock::time_point next_persist_scan_{};
+    // The quiet period (ContextStoreHooks::quiet): the last boundary with a request queued or
+    // running (worker only), and the last arrival (any thread; Clock ticks).
+    Clock::time_point last_busy_{};
+    std::atomic<Clock::rep> last_arrival_{0};
     std::atomic<bool> store_flush_{false};
     std::mutex hydration_mutex_;
     std::condition_variable hydration_cv_;
     std::deque<HydrationTask> hydration_queue_;
     std::deque<HydrationTask> lookup_queue_; // bucket lookups, run on lookup_reader_
     std::deque<HydrationTask> hydration_done_;
+    // Images read back that found no Host room, in the order they were read (worker only).
+    std::deque<HydrationTask> parked_hydrations_;
     // The buffer of a read the worker has finished with, for the reader's next read (see
     // kMaximumSpareReadBytes). Under hydration_mutex_.
-    std::vector<std::uint8_t> hydration_spare_;
+    ChargedBytes hydration_spare_;
+    // How often a read asks again for memory others hold.
+    static constexpr std::chrono::milliseconds kReadMemoryRetry{50};
     static constexpr std::size_t kMaximumSpareReadBytes = std::size_t{8} << 30U;
     static constexpr auto kSpareReadBufferIdle          = std::chrono::seconds(30);
     // Nanoseconds per byte downloaded from the bucket: assumed 100 MB/s until a download says

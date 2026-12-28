@@ -1,5 +1,6 @@
 set(ninfer_op_tests
   add_bias
+  value_rotation
   gelu
   hadamard_transform
   hadamard_overlap
@@ -11,6 +12,7 @@ set(ninfer_op_tests
   sigmoid_gated_add
   rmsnorm
   rmsnorm_pack_tail
+  glimmer
   gated_rmsnorm
   l2norm
   gated_delta_net
@@ -51,10 +53,51 @@ ninfer_add_op_test(ninfer_inkling2_reference_test NEEDS_SOURCE_DIR
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/inkling2_reference_test.cpp"
   LIBRARIES ninfer::json)
 
+# Host-only: NemoChonk's latent-MoE FP64 oracles (nemochonk_moe_ref.h) against the Python reference's golden
+# vectors (tools/nemochonk/emit_moe_golden.py).
+ninfer_add_op_test(ninfer_nemochonk_moe_reference_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/nemochonk_moe_reference_test.cpp"
+  LIBRARIES ninfer::json)
+# NemoChonk's router, MXFP4 experts, ReLU^2 and MXFP8 kernels (nemochonk_moe.h) against those oracles at the
+# model's shapes (512 experts, top 10, L 768, I 4096), records in device and mapped pinned host memory.
+ninfer_add_op_test(ninfer_nemochonk_moe_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_moe.cpp"
+  LIBRARIES ninfer_ops)
+
+# NemoChonk's coded dense matrices (nemochonk_linear.h) against the BF16 linears and head they replace, bit for bit.
+ninfer_add_op_test(ninfer_nemochonk_linear_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_linear.cpp"
+  LIBRARIES ninfer_ops)
+
+# Host-only: NemoChonk's DSA FP64 oracles and FP8 codec (nemochonk_dsa_ref.h) against the Python reference's golden
+# vectors (tools/nemochonk/emit_dsa_golden.py).
+ninfer_add_op_test(ninfer_nemochonk_dsa_reference_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/nemochonk_dsa_reference_test.cpp"
+  LIBRARIES ninfer::json)
+# NemoChonk's DSA store / lightning-indexer top-k / sparse MQA kernels (nemochonk_dsa.h) against those oracles.
+ninfer_add_op_test(ninfer_nemochonk_dsa_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_dsa.cpp"
+  LIBRARIES ninfer_ops)
+# Host-only: NemoChonk's wide-residual and GDP FP64 oracles (nemochonk_gdp_ref.h) against the Python reference's
+# golden vectors (tools/nemochonk/emit_gdp_golden.py).
+ninfer_add_op_test(ninfer_nemochonk_gdp_reference_test NEEDS_SOURCE_DIR
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/nemochonk_gdp_reference_test.cpp"
+  LIBRARIES ninfer::json)
+# NemoChonk's wide-residual and GDP kernels (nemochonk_residual.h, nemochonk_gdp.h) against those oracles at the
+# model's shapes: decode steps and a prefill chunk carrying the state, the gated norm, the residual read/write.
+ninfer_add_op_test(ninfer_nemochonk_gdp_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_gdp.cpp"
+  LIBRARIES ninfer_ops)
+
 # Host-only: the GGML linear registry against the dense tensors, heads and two-projection pairs of
 # the Qwen3.8-Flash-Next GGUF packs (a table in the test mirrors their tensor allocations).
 ninfer_add_op_test(ninfer_ggml_linear_registry_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_linear_registry.cpp"
+  LIBRARIES ninfer_core)
+
+# Host-only: every card's profile and column-route tables, whichever card the build serves.
+ninfer_add_op_test(ninfer_card_profile_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_card_profile.cpp"
   LIBRARIES ninfer_core)
 
 # Host-only: the GGML linears' affine Q4_K/Q5_K arithmetic (ggml_linear_emulation.h, both routes)
@@ -129,6 +172,11 @@ ninfer_add_op_test(ninfer_offloaded_moe_qwen4_test
 ninfer_add_op_test(ninfer_offloaded_moe_wide_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_wide.cu"
   LIBRARIES ninfer_ops ninfer_artifact)
+
+# The sampler's sorted-run merges (sampling_device.cuh) against std::sort on adversarial runs.
+ninfer_add_op_test(ninfer_sampling_merge_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sampling_merge.cu"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_linear_topk_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
@@ -219,6 +267,14 @@ endforeach()
 ninfer_add_op_test(ninfer_qsa_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa.cpp"
   LIBRARIES ninfer_ops)
+# sm_70: the same cases with NINFER_SM70_TENSOR_CORES=1, where attention calls of 16 Q heads over 2 KV heads take
+# the HMMA kernels (attention_wide_hmma.cu; its prefill-width instance from 256 queries: the three "prefill" cases).
+# Without the variable they run the plain wide kernel, so this variant is the only run that reaches them.
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  ninfer_add_test_variant(ninfer_qsa_tensor_cores_test ninfer_qsa_test)
+  set_tests_properties(ninfer_qsa_tensor_cores_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_TENSOR_CORES=1" SKIP_RETURN_CODE 77)
+endif()
 
 # Per-key softmax mass summed over query rows and heads (lossy-prefill scout) against FP64.
 ninfer_add_op_test(ninfer_attention_key_mass_test
@@ -227,6 +283,11 @@ ninfer_add_op_test(ninfer_attention_key_mass_test
 
 ninfer_add_op_test(ninfer_candidate_selector_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector.cpp"
+  LIBRARIES ninfer_ops)
+
+# DFlash2 tree verification: tree selection, linearize, column/KV compaction, tree-masked attention.
+ninfer_add_op_test(ninfer_draft_tree_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_draft_tree.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_softmax_attention_test
@@ -238,6 +299,13 @@ ninfer_add_op_test(ninfer_softmax_attention_test
 
 ninfer_add_test_variant(ninfer_softmax_attention_nvfp4_test
   ninfer_softmax_attention_test --nvfp4-only)
+# Causal grouped-query attention for the [D=128, Hq=48, Hkv=8] profile (Nanbeige). Self-contained
+# suite: builds a BF16 paged cache on the device and checks the append and cached paths against the
+# FP64 oracle. Kept separate so the D256 suite's kHeadDim stays untouched.
+ninfer_add_op_test(ninfer_causal_gqa_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_gqa.cpp"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_test_variant(ninfer_softmax_attention_k8v4_test
   ninfer_softmax_attention_test --k8v4-only)
@@ -248,6 +316,22 @@ ninfer_add_test_variant(ninfer_softmax_attention_k8v4_test
 # under a third of it.
 ninfer_add_test_variant(ninfer_softmax_attention_dflash2_test
   ninfer_softmax_attention_test --dflash2-only)
+# The cap and forced split count are cached on first use. Run each setting in a fresh process.
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70" AND NOT NINFER_HOST_ONLY)
+  foreach(mode IN ITEMS normal disabled forced max_override)
+    ninfer_add_test_variant(ninfer_sm70_wave_cap_${mode}_test
+      ninfer_softmax_attention_test --sm70-wave-cap-only)
+  endforeach()
+  set_tests_properties(ninfer_sm70_wave_cap_normal_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_VERIFY_ATTN_HMMA=1;NINFER_SM70_ATTN_WAVE_CAP=1;NINFER_SM70_HMMA_SPLITS=0")
+  set_tests_properties(ninfer_sm70_wave_cap_disabled_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_VERIFY_ATTN_HMMA=1;NINFER_SM70_ATTN_WAVE_CAP=0;NINFER_SM70_HMMA_SPLITS=0")
+  set_tests_properties(ninfer_sm70_wave_cap_max_override_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_VERIFY_ATTN_HMMA=1;NINFER_SM70_ATTN_WAVE_CAP=1;NINFER_SM70_HMMA_SPLITS=64")
+  set_tests_properties(ninfer_sm70_wave_cap_forced_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_VERIFY_ATTN_HMMA=1;NINFER_SM70_ATTN_WAVE_CAP=0;NINFER_SM70_HMMA_SPLITS=13")
+endif()
+
 # INT8-family (INT8-G64, rk8v4, rk4v4) FA2 prompt route: full prefill chunks, short launches and
 # key splits over 4K-40K histories against the FP64 oracle at sampled query rows. ~530 s with the
 # oracle on 12 threads (546 cases; 45-60 min single-threaded). TIMEOUT leaves room for a busy host.
@@ -261,6 +345,19 @@ set_tests_properties(
   ninfer_softmax_attention_dflash2_test
   ninfer_softmax_attention_int8_prompt_test
   PROPERTIES SKIP_RETURN_CODE 77)
+
+# causal_softmax_attention's [128,32,2] profile (Muse Glimmer 1.5): BF16 cache, caller scale,
+# global and sliding-window layers, against the FP64 oracle. GPU (default class).
+ninfer_add_op_test(ninfer_softmax_attention_glimmer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/glimmer_causal.cpp"
+  LIBRARIES ninfer_ops)
+if(CMAKE_CUDA_ARCHITECTURES STREQUAL "70")
+  # k8i4 on the opt-in FP16 tensor-core prompt route. The variable is read once per process.
+  ninfer_add_test_variant(ninfer_softmax_attention_glimmer_flash_test
+    ninfer_softmax_attention_glimmer_test --k8i4-flash)
+  set_tests_properties(ninfer_softmax_attention_glimmer_flash_test PROPERTIES
+    ENVIRONMENT "NINFER_SM70_FLASH_D128=1" SKIP_RETURN_CODE 77)
+endif()
 
 ninfer_add_op_test(ninfer_sliding_window_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"
@@ -326,6 +423,12 @@ ninfer_add_op_test(ninfer_attn_input_proj_test
 
 ninfer_add_op_test(ninfer_gdn_input_proj_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_input_proj.cpp"
+  LIBRARIES ninfer_ops)
+
+# attn_input_proj's and linear_swiglu's GGML block parents (Muse Glimmer 1.5's Q4_K), against the parent
+# GGML Linear they are defined by, at decode, verify and prefill widths; and their closed admission.
+ninfer_add_op_test(ninfer_ggml_fused_parents_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ggml_fused_parents.cpp"
   LIBRARIES ninfer_ops)
 
 # The lossy scout's int4 routes of the split attention and GDN input projections (ScoutA4Int), bit

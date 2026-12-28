@@ -126,6 +126,8 @@ struct SequencePlanningInputs {
     std::uint32_t ngram_min_match           = 0;
     // The narrow neural window of the adaptive draft window (0 when off).
     std::uint32_t adaptive_draft_tokens     = 0;
+    // DFlash2 tree verification is on (Muse Glimmer, BF16 cache, one device).
+    bool draft_tree                         = false;
     // MTP: each batch width's drafts (entry B - 1 for B requests), resolved from
     // SpeculativeOptions::mtp_batch_drafts; every entry is draft_window when the option is off.
     std::array<std::uint32_t, kMaximumConcurrency> mtp_batch_window{};
@@ -171,6 +173,8 @@ struct SequencePlanImpl {
     std::uint32_t ngram_min_match           = 0;
     // The narrow neural window of the adaptive draft window (0 when off).
     std::uint32_t adaptive_draft_tokens     = 0;
+    // DFlash2 tree verification is on (Muse Glimmer, BF16 cache, one device).
+    bool draft_tree                         = false;
     // MTP: each batch width's drafts (entry B - 1 for B requests), resolved from
     // SpeculativeOptions::mtp_batch_drafts; every entry is draft_window when the option is off.
     std::array<std::uint32_t, kMaximumConcurrency> mtp_batch_window{};
@@ -213,12 +217,19 @@ replay_record_width(SpeculativeBackend backend, std::uint32_t verify_drafts, boo
     return causal_scoring && scoring_decode_window >= 2 ? scoring_decode_window : 0U;
 }
 
+// Standalone lookup uses the ordinary frame and has no speculative round shapes.
+[[nodiscard]] inline std::uint32_t standalone_lookup_width(const SequencePlanImpl& plan) noexcept {
+    return plan.speculative_backend == SpeculativeBackend::None && plan.ngram_draft_tokens != 0
+               ? plan.ngram_draft_tokens + 1U
+               : 0U;
+}
+
 // The widest forward pass a pipeline stage boundary carries: prefill columns, or every lane's
 // verification columns. Sizes the boundary links and the scratch each stage needs around its layers.
 [[nodiscard]] inline std::uint64_t stage_boundary_columns(const SequencePlanImpl& plan) noexcept {
+    const auto width = std::max(max_verify_drafts(plan.round_shapes) + 1U, standalone_lookup_width(plan));
     return std::max<std::uint64_t>(std::min(plan.prefill_chunk, plan.capacity),
-                                   static_cast<std::uint64_t>(plan.max_concurrency) *
-                                       (max_verify_drafts(plan.round_shapes) + 1U));
+                                   static_cast<std::uint64_t>(plan.max_concurrency) * width);
 }
 
 // How many of the masked draft's feature layers pipeline stage `stage` owns. Zero for stage 0, which
@@ -233,7 +244,7 @@ struct SequencePlannerImpl {
 };
 
 // Largest merged-token count one media item may occupy under these startup options.
-[[nodiscard]] std::uint32_t vision_item_token_bound(std::uint32_t capacity,
+[[nodiscard]] std::uint32_t vision_item_token_bound(std::uint32_t capacity, const VisionConfig& vision,
                                                     const models::LoadOptions& features);
 
 [[nodiscard]] std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>

@@ -66,6 +66,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_6_27b_nvfp4` | Imported NVFP4, selected BF16 projections, Q8 vocabulary weights | `quantized` |
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
 | `qwen3_8_27b_nvfp4_qad` | NVIDIA's quantization-aware-distilled NVFP4/FP8 mix ([nvidia/Qwen3.8-27B-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD)) imported from ModelOpt naming: NVFP4 codes and scales word for word, FP8 codes word for word with the per-matrix scale rounded to BF16 rows (gain within 2^-8); Q8 embedding generated from its BF16 | `mtp` (Qwen/Qwen3.8-27B's MTP tensors; the export keeps only 11 of 15) |
+| `nemochonk` | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) exactly as trained: routed experts kept as their MXFP4 bytes (`mxfp4_up_down_record_v1`), MXFP8 linears stored as their MXFP8 values in BF16, everything else in its own words ([nemochonk-model.md](maintainer/nemochonk-model.md)) | None |
 | `bonsai2_27b_ternary` | Imported ternary T2 text tower with Hadamard-rotated Uses; the embedding is T2 too, stored inverse-rotated and restored to the primal basis by the runtime on gather | `ternary` (GGUF) |
 
 These names select conversion choices. Runtime execution is selected from the architecture,
@@ -102,11 +103,49 @@ python3 -m tools.convert \
   --out models/qwen3_8_27b_nvfp4_qad.ninfer
 ```
 
+For NemoChonk-Nano-95B-A7B, point `--model` at Mistral's consolidated checkpoint (`params.json`,
+`consolidated-*.safetensors`, `tekken.json`). The tokenizer resources are generated from `tekken.json` and the
+chat template is `tools/chat_templates/mistral5.jinja`; nothing else is needed. CPU conversion takes about four
+minutes and writes 60 GB (46 GB of experts):
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/NemoChonk-Nano-95B-A7B \
+  --recipe nemochonk \
+  --components text,mtp \
+  --device cpu \
+  --name NemoChonk-Nano-95B-A7B \
+  --out models/nemochonk-mxfp4.ninfer
+```
+
 Vision uses the main source, and so does MTP unless `--source mtp=PATH` supplies a separately trained
 head under the checkpoint's `mtp.*` tensor names. DFlash and DFlash2 use the corresponding named
 source, supplied as `--source dflash=PATH` or `--source dflash2=PATH`. An artifact may contain several optional
 components; the Engine loads only the ones selected at startup, including at most one speculative
 backend. Component availability and startup selection are independent.
+
+### MiniCPM5-15B-A2.5B
+
+Use the official BF16 safetensors directory with its tokenizer and chat template.
+This text-only recipe uses one dense block followed by 27 sparse blocks. Each sparse
+block routes to 16 of 160 experts and adds one ungated shared expert.
+
+```bash
+python -m tools.convert --model /path/to/MiniCPM5-15B-A2.5B \
+  --recipe minicpm5_15b_a2_5b --components text --out minicpm5.ninfer
+```
+
+The recipe stores attention, token embeddings and shared experts in Q8. The output
+head and routed down projections use Q6, dense down uses Q5, and the other FFN
+projections use Q4. The router correction bias stays in FP32. Use plain generation
+on a single device. This recipe does not include a draft model or vision tower.
+
+The sparse decode kernels default to floating-point activations. For experimental
+integer dot products on Volta, set `NINFER_MOE_DP4A_D3=1` for gate/up or
+`NINFER_MOE_DP4A_D4=1` for down before startup. `NINFER_MOE_DP4A=1` enables
+both unless overridden by a stage setting. These process-wide switches change
+activation rounding and can change generated tokens. Leave them unset when
+comparing against the default route.
 
 ### Ternary Bonsai 2 27B
 
@@ -442,6 +481,65 @@ The same command takes Unsloth's other quants in that repository, by swapping th
 `UD-IQ2_S`, `UD-IQ2_M`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-IQ3_S`, `UD-Q3_K_XL`, `UD-IQ4_XS`, `UD-IQ4_NL`, `UD-Q4_K_S`,
 `UD-Q4_K_M`, `UD-Q4_K_XL`, `UD-Q6_K` and `UD-Q6_K_XL`. Of these, only `UD-Q4_K_XL` and Q8_0 have been converted and
 served end to end so far; for the others only the converter's header checks and the kernels' tests have run.
+
+### Another quant's n-gram volume
+
+A model can read the n-gram volume of another quant of the same model, for example `UD-Q4_K_XL` weights
+with the Q8_0 table. The server takes the row format from the volume's header, but each conversion writes a
+random volume id into the artifact and its volume, so the other quant's volume is refused with
+`n-gram volume does not hold this artifact's table (row count or volume id differ)`. Give a copy of it the id
+of the volume that belongs to your model:
+
+```bash
+# A copy, so the Q8_0 model keeps working with its own volume (21.8 GB)
+cp --reflink=auto out/qwen4_35b_a3b_q8_0.ngram out/qwen4_35b_a3b_q4_k_xl.q8_0.ngram
+# Copy the 16-byte volume id from the Q4 model's own volume. conv=notrunc is required:
+# without it dd cuts the file to 60 bytes
+dd if=out/qwen4_35b_a3b_q4_k_xl.ninfer.ngram of=out/qwen4_35b_a3b_q4_k_xl.q8_0.ngram \
+  bs=1 skip=44 seek=44 count=16 conv=notrunc
+ninfer-serve out/qwen4_35b_a3b_q4_k_xl.ninfer --ngram-volume out/qwen4_35b_a3b_q4_k_xl.q8_0.ngram ...
+```
+
+At startup the server reports `n-gram table: the volume holds the artifact's rows as ggml_q8_0 (the
+artifact's are ggml_iq4_nl)`.
+
+**Only do this between quants of the same model.** The id is what stops a server from reading the wrong table,
+and after this change nothing else checks it beyond the row count and row size. For Unsloth's `UD-Q4_K_XL` and `Q8_0` GGUFs of
+Qwen4-35B-A3B, 20,480 rows sampled across the table on 2026-12-23 were the same rows in the same order,
+quantized differently. The id change was tested on small volumes; the full pairing has not been run on a GPU,
+and its effect on quality and speed has not been measured. The Q8_0 volume takes 21.8 GB of disk against
+11.7 GB for the IQ4_NL one, and `--ngram-ram-mib` holds about half as many rows per MiB.
+
+### A BF16 n-gram volume for the Q8_0 artifact
+
+The Q8_0 artifact's n-gram volume holds the GGUF's Q8_0 rows, but the PLE table is BF16 in the
+checkpoint. The reporter of [issue #771](https://github.com/ashalliants/ninfer-3090/issues/771) measured
+the rounding on llama.cpp b13171 (Tesla V100, ISTA-DASLab's IQ3_XXS GSQ-RCO weights): swapping only the
+n-gram table from BF16 to Q8_0 changed 2.48% of the top-1 tokens over 16 x 4096 tokens of text (KLD mean
+0.0081). NInfer's server returns no log-probabilities for this model, so the KLD has not been measured on
+NInfer.
+
+To serve the BF16 table, `tools.convert.ngram_reencode` writes a second volume from a GGUF whose
+`per_layer_token_embd.weight` is BF16: `ngram/Qwen4-35B-A3B-ngram-BF16.gguf` in
+[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF), or
+`BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf` in `unsloth/Qwen4-35B-A3B-GGUF` (both 41.0 GB; their rows were
+byte-identical in a 6,656-row sample). It checks every row against the Q8_0 volume (each Q8_0 value within
+0.6 |d| of the BF16 one, so a GGUF of another table is refused) and gives the new volume the old one's id.
+The artifact is not rewritten: the server reads the volume's header and serves the rows in the volume's own
+format ([storage layouts Section 12](maintainer/storage-layouts.md#12-the-n-gram-volume-outside-the-artifact)).
+
+```bash
+python -m tools.convert.ngram_reencode out/qwen4_35b_a3b_q8_0.ngram Qwen4-35B-A3B-ngram-BF16.gguf \
+  out/qwen4_35b_a3b_bf16.ngram
+ninfer-serve out/qwen4_35b_a3b_q8_0_vision.ninfer --ngram-volume out/qwen4_35b_a3b_bf16.ngram ...
+```
+
+What it costs: 41.0 GB of disk against 21.8 GB, 256 MiB of host RAM for the row cache against 136 MiB, and
+`--ngram-ram-mib` holds about half as many rows per MiB. Each row read from disk is still one 4 KiB read,
+and the reporter measured no decode or prefill change on a Tesla V100 with the volume on NVMe (issue #771).
+A setup that holds most of the Q8_0 table in RAM (`--ngram-ram-mib auto` on the V100's Q5_K/Q6_K build holds
+84%) holds under half of the BF16 one, so more rows come from disk; that case has not been measured. Only Q8_0 volumes can be re-encoded: the RTX 3090 artifacts (`UD-IQ4_XS`, `UD-Q4_K_XL`) have IQ4_NL
+volumes, which the row check does not decode.
 `UD-IQ1_S` to `UD-IQ2_XS`, the three `UD-Q5_K_*` quants and `UD-Q8_K_XL` are refused at conversion, with the
 tensor named ([which and why](maintainer/qwen4-exp-model.md#qwen4-35b-a3b-from-unsloths-other-mixes-ud-iq2_s-to-ud-q6_k_xl)).
 
@@ -456,6 +554,23 @@ of the old one copied unchanged plus the tower; the n-gram volume still applies:
 python -m tools.convert.add_mmproj out/qwen4_35b_a3b_q8_0.ninfer mmproj-BF16.gguf \
   out/qwen4_35b_a3b_q8_0_vision.ninfer
 ```
+
+### Muse Glimmer 1.5 images
+
+`download-model glimmer15` fetches `glimmer15-vision.ninfer`, which has the vision tower. It was made from the
+text-only `glimmer15.ninfer` with the same tool; to do that yourself you need four files of the full-precision checkpoint; the whole tower is in the last shard (5.2 GB):
+
+```bash
+hf download meta-models/Muse-Glimmer-1.5-30B config.json processor_config.json model.safetensors.index.json \
+  model-00012-of-00012.safetensors --local-dir Muse-Glimmer-1.5-30B
+python -m tools.convert.add_mmproj models/glimmer15.ninfer Muse-Glimmer-1.5-30B/ models/glimmer15-vision.ninfer
+```
+
+The new file is 23.4 GB and holds every object of the old one unchanged. To
+convert from scratch instead, add `vision` to `--components` and `--source vision=Muse-Glimmer-1.5-30B/` to the
+`glimmer_1_5_int4` recipe.
+
+### A newer MTP drafter
 
 When only the MTP drafter changes upstream (Qwen re-published Qwen4-35B-A3B's MTP weights on 2026-12-07, and
 Unsloth's GGUFs changed only in their NextN block, `blk.40.*`), `tools.convert.graft_mtp` rewrites just the
@@ -497,7 +612,7 @@ prints how many values it touched, and `tests/convert/qwen4_exp_verify.py` check
 against its own integer rounding of the GGUF's values. Everything else is still byte for byte.
 
 The PLE n-gram table is not stored in the artifact. The converter writes it after the artifact as
-a separate n-gram volume (storage layouts Section 11), by default `OUT.ngram`; `--ngram-out PATH`
+a separate n-gram volume (storage layouts Section 12), by default `OUT.ngram`; `--ngram-out PATH`
 places it elsewhere, for example on another NVMe drive, and refuses to replace an existing file.
 The artifact records the volume's geometry and a random 16-byte volume id in its text config
 (`ngram_table`). To convert again without rewriting the 29 GB volume, pass `--ngram-reuse PATH`:
@@ -598,8 +713,19 @@ The Engram table (`DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf`, the build's last sha
 token, so it is not stored in the artifact. `--ngram-out PATH` also writes it as a separate volume (one row per
 4 KiB read, the rows' GGUF bytes exactly, never replacing an existing file; any drive) and binds the artifact to
 that volume's id; `--ngram-reuse PATH` binds to an existing volume of the same table (header, size and 512
-sampled rows are checked). Without either the artifact records the volume's geometry but no id. Nothing loads
-the artifact until the model's runtime lands (milestone 4 of the [DSV4 plan](maintainer/dsv4-flash-plan.md)).
+sampled rows are checked). Without either the artifact records the volume's geometry but no id.
+
+`ninfer` and `ninfer-serve` load the artifact, one request at a time. They read the Engram table only from a
+folder given with `--engram-dir DIR`, not from a volume named here. This writes the folder (about 112 GB):
+
+```bash
+python -m tools.convert.dsv4_engram_volume \
+  /models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-00001-of-00006.gguf /models/dsv4-engram
+```
+
+Without the folder the model still answers, at reduced quality, and startup says so. The routed experts (132 GB)
+stay in the artifact file and are read as they are needed, so put it on the fastest drive that has room. The
+[DSV4 plan](maintainer/dsv4-flash-plan.md) has the design, the measurements and what is not done.
 
 ## Write a conversion method
 

@@ -8,11 +8,14 @@
 #include <chrono>
 #include <thread>
 #include <cstdint>
+#include <cstdio>
+#include <span>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <condition_variable>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -211,6 +214,119 @@ void test_round_trip() {
     check(store.find("abc123")->last_used_ms > used_before, "a read did not refresh last use");
     check(!store.load("deadbeef").has_value(), "an unknown id loaded");
     check(!store.load("../escape").has_value(), "an unsafe id loaded");
+}
+
+// An image read front to back, piece by piece, with the largest piece it was asked for; it stops
+// (ContextStore::Aborted) once `stop_after` pieces have been read, when given.
+class PieceSource final : public ContextStore::Source {
+public:
+    explicit PieceSource(std::vector<std::uint8_t> image, std::size_t stop_after = SIZE_MAX)
+        : image_(std::move(image)), stop_after_(stop_after) {}
+    [[nodiscard]] std::uint64_t size() const override { return image_.size(); }
+    [[nodiscard]] std::span<const std::uint8_t> next(std::size_t count) override {
+        if (!finished && pieces == stop_after_) { throw ContextStore::Aborted(); }
+        ++pieces;
+        largest = std::max(largest, count);
+        // A fresh buffer each time, as a stream fills one: the store must not keep a piece.
+        piece_.assign(image_.begin() + static_cast<std::ptrdiff_t>(at_),
+                      image_.begin() + static_cast<std::ptrdiff_t>(at_ + count));
+        at_ += count;
+        return piece_;
+    }
+    void rewind() override {
+        ++rewinds;
+        at_ = 0;
+    }
+    void finish() override { finished = true; }
+    bool finished       = false;
+    std::size_t pieces  = 0;
+    std::size_t rewinds = 0;
+    std::size_t largest = 0;
+
+private:
+    std::vector<std::uint8_t> image_;
+    std::vector<std::uint8_t> piece_;
+    std::size_t at_ = 0;
+    std::size_t stop_after_;
+};
+
+// A streamed private image must stay named on disk, including after a restart.
+void test_streamed_session_retirement() {
+    TempDirectory tmp;
+    const auto bytes = pseudo_random(2048, 41);
+    {
+        ContextStore store(options_for(tmp.path()));
+        auto first = describe("aa"); first.session_key = "owui-chat-1";
+        auto second = describe("ab"); second.session_key = "owui-chat-2";
+        PieceSource source(bytes);
+        store.put(first, source, {});
+        store.put(second, bytes, {});
+        auto next = describe("ac"); next.session_key = "owui-chat-1";
+        const std::vector<std::array<std::uint64_t, 2>> prefix(101, {0, 0});
+        next.prefix_digests = prefix;
+        PieceSource replacement(bytes);
+        store.put(next, replacement, {});
+        check(!store.find("aa") && store.find("ab"), "streamed rewrite retired the wrong session");
+    }
+    {
+        ContextStore store(options_for(tmp.path()));
+        const auto info = store.find("ac");
+        check(info && info->session_key == "owui-chat-1", "streamed session key lost across restart");
+        check(store.erase_session("model-a", "owui-chat-1") == 1, "streamed image could not be retired");
+        check(!store.find("ac") && store.find("ab"), "streamed invalidation erased the wrong image");
+    }
+}
+
+// A put from a Source stores what a put of the whole image stores, reads its regions one chunk at a
+// time, and one that stops leaves nothing behind and is not a failure.
+void test_put_from_a_source() {
+    const auto head   = pseudo_random(300, 1);
+    const auto state  = pseudo_random(2500, 2);
+    const auto kv     = pseudo_random(4000, 3);
+    const auto tail   = pseudo_random(8, 4);
+    const auto image  = concat({head, state, kv, tail});
+    const std::array regions{ContextStore::Region{300, 2500}, ContextStore::Region{2800, 4000}};
+    TempDirectory whole_directory;
+    ContextStore whole(options_for(whole_directory.path()));
+    const auto expected = whole.put(describe("abc123"), image, regions);
+
+    TempDirectory directory;
+    ContextStore store(options_for(directory.path()));
+    PieceSource source(image);
+    const auto put = store.put(describe("abc123"), source, regions);
+    check(put.image_bytes == expected.image_bytes && put.chunk_bytes_written == expected.chunk_bytes_written &&
+              put.chunk_bytes_reused == 0,
+          "a put from a source wrote other chunks than a put of the whole image");
+    check(source.largest <= 1024, "a put from a source asked for more than one chunk at a time");
+    check(store.load("abc123").value_or(std::vector<std::uint8_t>{}) == image, "a put from a source did not round trip");
+    check(chunk_files(directory.path()).size() == chunk_files(whole_directory.path()).size(),
+          "a put from a source wrote another number of chunk files");
+
+    // Grown by a chunk: only the new chunk is written, as for a whole image.
+    const auto grown = concat({head, state, kv, pseudo_random(1024, 5), tail});
+    PieceSource again(grown);
+    const auto second = store.put(describe("abc124", 120), again,
+                                  std::array{ContextStore::Region{300, 2500}, ContextStore::Region{2800, 5024}});
+    check(second.chunk_bytes_written == 1024 + (4000 % 1024) && store.load("abc124") == grown,
+          "a grown image from a source rewrote chunks the store held");
+
+    check(source.rewinds == 1, "a put from a source did not read it twice (plan, then write)");
+
+    // Stopped part way through writing its chunks (the first read is 9 pieces: the header, three
+    // chunks of state, four of pages and the checksum): nothing of it stays, and it is not counted
+    // as a failure.
+    const auto files_before    = chunk_files(directory.path()).size();
+    const auto failures_before = store.stats().put_failures;
+    PieceSource stopping(concat({head, pseudo_random(2500, 6), pseudo_random(4000, 7), tail}), 9 + 3);
+    bool aborted = false;
+    try {
+        (void)store.put(describe("abc125"), stopping, regions);
+    } catch (const ContextStore::Aborted&) { aborted = true; }
+    check(aborted, "a source that stopped did not abandon the put");
+    check(!store.find("abc125") && chunk_files(directory.path()).size() == files_before,
+          "an abandoned put left an image or chunk files behind");
+    check(store.stats().put_failures == failures_before, "an abandoned put counted as a failure");
+    check(store.load("abc124") == grown, "an abandoned put damaged another image");
 }
 
 void test_incremental_put_writes_only_new_chunks() {
@@ -455,6 +571,8 @@ class MemoryObjectStore final : public ninfer::ObjectStore {
 public:
     void put(const std::string& key, std::span<const std::uint8_t> bytes) override {
         gate();
+        // Lets a test fail one put (it throws), as a bucket failing mid-upload would.
+        if (on_put) { on_put(key); }
         std::scoped_lock lock(mutex);
         if (down) { throw std::runtime_error("the bucket is unreachable"); }
         objects[key] = {std::vector<std::uint8_t>(bytes.begin(), bytes.end()), ++clock};
@@ -553,6 +671,7 @@ public:
     std::function<void()> on_chunk_get;
     std::function<void()> on_manifest_get;
     std::function<void()> on_exists;
+    std::function<void(const std::string&)> on_put;
     // Transfers waiting at the gate now (set_hold).
     std::atomic<int> held{0};
 
@@ -1392,8 +1511,9 @@ void test_fetch_install_failure_is_a_miss() {
 }
 
 // An image whose upload failed is never evicted to the remote: the bucket does not hold it, so
-// keeping its manifest while deleting its chunks would lose the only copy. And the images it
-// superseded may be registered from the bucket again, since no replacement was published.
+// keeping its manifest while deleting its chunks would lose the only copy. The images it
+// superseded stay blocked while it still owes their retirement (it is uploaded again), and may
+// be registered from the bucket again once it is gone, since then no replacement will be published.
 void test_failed_upload_keeps_the_local_copy_and_releases_superseded() {
     TempDirectory directory;
     auto remote = std::make_shared<MemoryObjectStore>();
@@ -1406,9 +1526,13 @@ void test_failed_upload_keeps_the_local_copy_and_releases_superseded() {
     check(drained(store), "the failed upload did not settle");
     check(store.stats().remote_upload_failures >= 1, "the upload did not fail");
     remote->down = false;
-    // Turn 1's manifest is still the bucket's latest: a refresh may register it again.
-    check(store.refresh_remote() == 1 && store.find("a"), "a superseded image stayed blocked after its replacement failed");
+    check(store.refresh_remote() == 0 && !store.find("a"),
+          "a superseded image was registered while its replacement still owes its retirement");
     check(store.find("b") && store.find("b")->local, "the unpublished image lost files");
+    // The replacement goes: turn 1's manifest is the bucket's latest again.
+    check(store.erase("b"), "the replacement was not erased");
+    check(store.refresh_remote() == 1 && store.find("a"),
+          "a superseded image stayed blocked after its replacement went");
 
     // Under space pressure an image whose upload failed is removed whole, as without a remote,
     // never kept as a manifest pointing at a bucket copy that does not exist.
@@ -1626,6 +1750,339 @@ void test_queued_upload_of_a_retired_version_is_dropped() {
     check(remote_manifests(*remote) == 0 && store.stats().remote_fenced == 1,
           "a queued upload published a retired version");
     check(store.find("a").has_value(), "the local copy of a fenced version was lost");
+}
+
+// The process dies after a write superseded an older version here but before its upload ran.
+// What the upload was to retire is recorded beside the manifest, so after the restart the older
+// version is not registered from the bucket again, and the upload of the recovered replacement
+// still fences and deletes it.
+void test_restart_before_the_upload_still_retires_superseded_versions() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    std::int64_t turn1_created = 0;
+    {
+        ContextStore store(remote_options(directory.path(), remote));
+        put_turn(store, 1);
+        check(drained(store), "turn 1 did not upload");
+        turn1_created = store.find("a")->created_ms;
+    }
+    remote->clock += 10;
+    {
+        ContextStore::Options options = remote_options(directory.path(), remote);
+        options.remote_upload_delay   = std::chrono::seconds(3600);
+        ContextStore store(options);
+        check(drained(store), "the start-up refresh did not finish");
+        put_turn(store, 2);
+        check(!store.find("a").has_value(), "turn 2 did not supersede turn 1");
+        // Closed with the upload still waiting: it never runs, as when the process dies.
+    }
+    check(remote_objects_matching(*remote, "manifests/a.manifest") == 1 &&
+              remote_objects_matching(*remote, "tombstones/") == 0,
+          "the bucket changed before the replacement's upload ran");
+    check(fs::exists(directory.path() / "manifests" / "b.retire"),
+          "the retirements the upload owes were not recorded");
+
+    ContextStore store(remote_options(directory.path(), remote));
+    check(drained(store), "the start-up refresh did not finish");
+    check(!store.find("a").has_value(), "a superseded version was registered from the bucket after a restart");
+    check(store.upload_unpublished("model-a", std::chrono::steady_clock::now() + std::chrono::seconds(10)),
+          "the recovered replacement was not uploaded");
+    check(remote_objects_matching(*remote, "manifests/b.manifest") == 1,
+          "the recovered replacement is not in the bucket");
+    check(remote_objects_matching(*remote, "manifests/a.manifest") == 0,
+          "the superseded manifest was not deleted after the restart");
+    check(remote_objects_matching(*remote, "tombstones/a." + std::to_string(turn1_created)) == 1,
+          "the superseded version was not fenced after the restart");
+    check(!fs::exists(directory.path() / "manifests" / "b.retire"),
+          "the record outlived the upload that settled it");
+    check(!store.find("a").has_value(), "the superseded version came back");
+}
+
+// A record that cannot be read owes nothing: the image still uploads, and the damage is counted.
+void test_a_damaged_retirement_record_is_dropped() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    {
+        ContextStore::Options options = remote_options(directory.path(), remote);
+        options.remote_upload_delay   = std::chrono::seconds(3600);
+        ContextStore store(options);
+        check(drained(store), "the start-up refresh did not finish");
+        put_turn(store, 1);
+        put_turn(store, 2);
+    }
+    const fs::path record = directory.path() / "manifests" / "b.retire";
+    check(fs::exists(record), "the retirements were not recorded");
+    {
+        std::ofstream damaged(record, std::ios::binary | std::ios::trunc);
+        damaged << "not an id\n";
+    }
+    ContextStore store(remote_options(directory.path(), remote));
+    check(drained(store), "the start-up refresh did not finish");
+    check(store.stats().corrupt_retirements == 1, "the damaged record was not counted");
+    check(!fs::exists(record), "the damaged record was kept");
+    check(store.upload_unpublished("model-a", std::chrono::steady_clock::now() + std::chrono::seconds(10)) &&
+              remote_objects_matching(*remote, "manifests/b.manifest") == 1,
+          "an image with a damaged record was not uploaded");
+}
+
+// The manifest PUT of a replacement fails after its fences went up. The fences stay (removing
+// them could delete one another engine wrote for the same version), and the replacement, still
+// unpublished, retires the version when it is uploaded again.
+void test_a_failed_manifest_upload_leaves_its_fences() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore store(remote_options(directory.path(), remote));
+    put_turn(store, 1);
+    check(drained(store), "turn 1 did not upload");
+    const std::int64_t turn1_created = store.find("a")->created_ms;
+    const std::string fence = "ninfer/tombstones/a." + std::to_string(turn1_created);
+    {
+        // Another engine that held turn 1 retired it too, and wrote the same fence.
+        std::scoped_lock lock(remote->mutex);
+        remote->objects[fence] = {{}, ++remote->clock};
+    }
+    remote->on_put = [](const std::string& key) {
+        if (key.find("manifests/b.manifest") != std::string::npos) {
+            throw std::runtime_error("the bucket refused the manifest");
+        }
+    };
+    remote->clock += 10;
+    put_turn(store, 2);
+    check(drained(store), "the failed upload did not settle");
+    remote->on_put = nullptr;
+    check(store.stats().remote_upload_failures == 1 &&
+              remote_objects_matching(*remote, "manifests/b.manifest") == 0,
+          "the manifest upload did not fail");
+    check(remote_objects_matching(*remote, fence) == 1,
+          "a failed manifest upload removed a fence another engine also wrote");
+
+    // Uploaded again later, it still retires turn 1.
+    check(store.upload_unpublished("model-a", std::chrono::steady_clock::now() + std::chrono::seconds(10)),
+          "the replacement was not uploaded again");
+    check(remote_objects_matching(*remote, "manifests/b.manifest") == 1 &&
+              remote_objects_matching(*remote, "manifests/a.manifest") == 0 &&
+              remote_objects_matching(*remote, fence) == 1,
+          "the retried upload did not retire the superseded version");
+    check(!fs::exists(directory.path() / "manifests" / "b.retire"),
+          "the record outlived the upload that settled it");
+}
+
+// The upload of a replacement fails before any fence went up (the bucket is down), which lifts the
+// blocks on what it retires. Written again with nothing new to supersede, it still owes those
+// versions (its record), so they are blocked again until its upload runs.
+void test_a_rewrite_after_a_failed_upload_blocks_what_it_still_owes() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore::Options options = remote_options_refreshing_explicitly(directory.path(), remote);
+    options.remote_upload_delay   = std::chrono::seconds(3600);
+    ContextStore store(options);
+    put_turn(store, 1);
+    check(drained(store), "turn 1 did not upload");
+    remote->down = true;
+    remote->clock += 10;
+    put_turn(store, 2);
+    check(drained(store), "the failed upload did not settle");
+    check(store.stats().remote_upload_failures == 1, "the upload did not fail");
+    remote->down = false;
+    remote->clock += 10;
+    put_turn(store, 2); // waits out its delay
+    (void)store.refresh_remote();
+    check(!store.find("a").has_value(), "a version the rewrite still owes was registered again");
+    check(drained(store), "the rewrite did not upload");
+    check(remote_objects_matching(*remote, "manifests/a.manifest") == 0 &&
+              remote_objects_matching(*remote, "tombstones/a.") == 1,
+          "the rewrite did not retire what the failed upload owed");
+}
+
+// A restart's block on what an unpublished image owes lasts until its upload, however long that
+// waits: it is not pruned with the rest of the remote bookkeeping.
+void test_a_retirement_block_outlasts_the_bookkeeping_horizon() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    {
+        ContextStore::Options options = remote_options(directory.path(), remote);
+        options.remote_upload_delay   = std::chrono::seconds(3600);
+        ContextStore store(options);
+        put_turn(store, 1);
+        check(drained(store), "turn 1 did not upload");
+        remote->clock += 10;
+        put_turn(store, 2);
+    }
+    ContextStore::Options options   = remote_options(directory.path(), remote);
+    options.remote_upload_delay     = std::chrono::seconds(3600);
+    options.remote_touch_interval   = std::chrono::seconds(1);
+    ContextStore store(options);
+    check(drained(store), "the start-up refresh did not finish"); // also the first prune
+    check(!store.find("a").has_value(), "a superseded version was registered after the restart");
+    remote->clock += 120'000;
+    (void)store.put(describe("c0"), pseudo_random(2000, 9), std::array{ContextStore::Region{0, 2000}});
+    check(drained(store), "the unrelated upload did not finish"); // the prune runs after it
+    (void)store.refresh_remote();
+    check(!store.find("a").has_value(), "a retirement's block expired before its upload ran");
+}
+
+// The record cannot be written: the older images are not superseded by this write, so nothing is
+// removed that a restart could no longer retire.
+void test_a_put_whose_record_cannot_be_written_supersedes_nothing() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore::Options options = remote_options(directory.path(), remote);
+    options.remote_upload_delay   = std::chrono::seconds(3600);
+    ContextStore store(options);
+    check(drained(store), "the start-up refresh did not finish");
+    put_turn(store, 1);
+    // A directory in the record's place makes its write fail.
+    fs::create_directories(directory.path() / "manifests" / "b.retire" / "blocker");
+    put_turn(store, 2);
+    check(store.find("b").has_value(), "the put failed");
+    check(store.find("a").has_value(), "an image was superseded without a record to retire it by");
+    check(store.stats().superseded == 0, "a supersession was counted");
+}
+
+// The replacement's upload fails before any fence went up. What it owes stays blocked, so a
+// refresh before its retry does not register the retired version again, and the retry deletes
+// that version's manifest.
+void test_a_failed_upload_keeps_what_it_owes_blocked_until_the_retry() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore store(remote_options_refreshing_explicitly(directory.path(), remote));
+    put_turn(store, 1);
+    check(drained(store), "turn 1 did not upload");
+    remote->down = true;
+    remote->clock += 10;
+    put_turn(store, 2);
+    check(drained(store), "the failed upload did not settle");
+    check(store.stats().remote_upload_failures == 1, "the upload did not fail");
+    remote->down = false;
+    (void)store.refresh_remote();
+    check(!store.find("a").has_value(), "a version the failed replacement owes was registered again");
+    check(store.upload_unpublished("model-a", std::chrono::steady_clock::now() + std::chrono::seconds(10)),
+          "the replacement was not uploaded again");
+    check(!store.find("a").has_value() && remote_objects_matching(*remote, "manifests/a.manifest") == 0 &&
+              remote_objects_matching(*remote, "tombstones/a.") == 1,
+          "the retry left the retired version live");
+}
+
+// A crash inside put(), after the record was written but before the superseded image was
+// removed, leaves both on disk: the restart removes that exact version, as put() would have.
+void test_a_restart_removes_a_retired_version_still_held() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    const fs::path manifest = directory.path() / "manifests" / "a.manifest";
+    std::vector<std::uint8_t> turn1;
+    {
+        ContextStore store(remote_options(directory.path(), remote));
+        put_turn(store, 1);
+        check(drained(store), "turn 1 did not upload");
+        std::ifstream in(manifest, std::ios::binary);
+        turn1.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    remote->clock += 10;
+    {
+        ContextStore::Options options = remote_options(directory.path(), remote);
+        options.remote_upload_delay   = std::chrono::seconds(3600);
+        ContextStore store(options);
+        put_turn(store, 2);
+    }
+    check(!turn1.empty() && !fs::exists(manifest), "turn 2 did not supersede turn 1");
+    {
+        std::ofstream out(manifest, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(turn1.data()), static_cast<std::streamsize>(turn1.size()));
+    }
+    ContextStore store(remote_options(directory.path(), remote));
+    check(!store.find("a").has_value(), "a retired version left by a crash inside put() is still offered");
+    check(store.upload_unpublished("model-a", std::chrono::steady_clock::now() + std::chrono::seconds(10)) &&
+              remote_objects_matching(*remote, "manifests/a.manifest") == 0,
+          "the recovered replacement did not retire the version");
+}
+
+// A fetch that failed for an image written here (it has no bucket time) is given up on only for
+// the bookkeeping horizon, like any other failure: the id registers again after it.
+void test_a_failed_fetch_of_a_local_write_expires() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore::Options options = remote_options_refreshing_explicitly(directory.path(), remote);
+    options.max_bytes             = 8000; // room for one image
+    options.remote_touch_interval = std::chrono::seconds(1);
+    ContextStore store(options);
+    (void)store.put(describe("0a"), concat({pseudo_random(30, 1), pseudo_random(5000, 2)}),
+                    std::array{ContextStore::Region{30, 5000}});
+    check(drained(store), "upload 0a");
+    remote->clock += 10;
+    (void)store.put(describe("0b"), concat({pseudo_random(30, 3), pseudo_random(5000, 4)}),
+                    std::array{ContextStore::Region{30, 5000}});
+    check(drained(store), "upload 0b");
+    const auto evicted = store.find("0a");
+    check(evicted && !evicted->local, "0a was not evicted to the bucket");
+    // Its chunks are missing from the bucket for a while: the load fails and 0a is given up on.
+    std::map<std::string, std::pair<std::vector<std::uint8_t>, std::int64_t>> saved;
+    {
+        std::scoped_lock lock(remote->mutex);
+        saved = remote->objects;
+        std::erase_if(remote->objects, [](const auto& item) { return item.first.find("/chunks/") != std::string::npos; });
+    }
+    check(!store.load("0a").has_value() && !store.find("0a").has_value(), "the failed fetch did not drop 0a");
+    {
+        std::scoped_lock lock(remote->mutex);
+        remote->objects = saved;
+    }
+    (void)store.refresh_remote();
+    check(!store.find("0a").has_value(), "a failed image was registered again at once");
+    remote->clock += 120'000;
+    (void)store.put(describe("0c"), pseudo_random(200, 9), std::array{ContextStore::Region{0, 200}});
+    check(drained(store), "the upload that runs the prune did not finish");
+    (void)store.refresh_remote();
+    check(store.find("0a").has_value(), "a failed fetch of a local write was given up on for good");
+}
+
+// The image that owes a retirement goes while its upload is running (taken off the queue, its
+// fences not yet written): the running upload still owes it, so a refresh in between does not
+// register the retired version.
+void test_a_running_upload_keeps_what_it_owes_blocked() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore store(remote_options_refreshing_explicitly(directory.path(), remote));
+    put_turn(store, 1);
+    check(drained(store), "turn 1 did not upload");
+    remote->clock += 10;
+    std::atomic<bool> paused{false};
+    bool registered_meanwhile = true;
+    remote->on_exists = [&] {
+        // The upload's first bucket call: its own tombstone check, before any fence.
+        if (paused.exchange(true)) { return; }
+        (void)store.erase("b");
+        (void)store.refresh_remote();
+        registered_meanwhile = store.find("a").has_value();
+    };
+    put_turn(store, 2);
+    check(drained(store), "turn 2's upload did not finish");
+    remote->on_exists = nullptr;
+    check(paused, "the upload never checked its tombstone");
+    check(!registered_meanwhile, "a version a running upload owes was registered while it ran");
+}
+
+// The image that owes a retirement goes while its upload is queued, and the queued upload is
+// then given up (the queue is full): nothing owes the version any longer, so it may be registered
+// again, the bucket's copy being the latest.
+void test_a_dropped_upload_releases_what_nothing_else_owes() {
+    TempDirectory directory;
+    auto remote = std::make_shared<MemoryObjectStore>();
+    ContextStore::Options options = remote_options_refreshing_explicitly(directory.path(), remote);
+    options.remote_upload_delay   = std::chrono::seconds(3600);
+    ContextStore store(options);
+    put_turn(store, 1);
+    check(drained(store), "turn 1 did not upload");
+    remote->clock += 10;
+    put_turn(store, 2); // queued, owes turn 1
+    check(store.erase("b"), "the replacement was not erased");
+    for (std::size_t index = 0; index < ContextStore::kMaximumQueuedUploads; ++index) {
+        char id[8];
+        std::snprintf(id, sizeof(id), "c%03zx", index);
+        (void)store.put(describe(id), pseudo_random(100, 100 + index), std::array{ContextStore::Region{0, 100}});
+    }
+    check(store.stats().remote_uploads_dropped >= 1, "the full queue dropped nothing");
+    check(store.refresh_remote() >= 1 && store.find("a").has_value(),
+          "a version nothing owes any longer stayed blocked after its upload was dropped");
 }
 
 // A request to the bucket that is still going at the deadline is abandoned there, for the
@@ -3709,6 +4166,48 @@ void test_put_budgets_against_free_disk_space() {
 // Two engines' stores side by side on one volume, writing at the same moment, when the volume has
 // room for one of the images and the reserve: one put checks and writes while the other waits, so
 // exactly one is refused as "volume is full" and the volume never goes below the reserve.
+// A put from a source that had to evict images to make room is written to the end, however its
+// source would stop: stopping it then would lose the evicted images for nothing. A put that evicted
+// nothing still stops (test_put_from_a_source).
+void test_a_put_that_evicted_for_room_is_not_stopped() {
+    TempDirectory directory;
+    ContextStore::Options options = options_for(directory.path());
+    std::int64_t now_ms            = 1'000'000;
+    options.clock                  = [&] { return now_ms; };
+    std::uint64_t volume           = 16'000;
+    options.available_bytes        = [&] {
+        const std::uint64_t used = bytes_on_disk(directory.path());
+        return used < volume ? volume - used : 0;
+    };
+    options.reserve_bytes          = 2000;
+    ContextStore store(options);
+    const auto image = [](std::uint32_t seed) {
+        return concat({pseudo_random(30, seed), pseudo_random(5000, 100 + seed)});
+    };
+    const std::array regions{ContextStore::Region{30, 5000}};
+    for (std::uint32_t i = 1; i <= 2; ++i) {
+        now_ms += 1000;
+        (void)store.put(describe("a" + std::to_string(i)), image(i), regions);
+    }
+    // The pieces of the first read, from a put into an empty store (both reads are the same).
+    TempDirectory scratch_directory;
+    ContextStore scratch(options_for(scratch_directory.path()));
+    PieceSource counting(image(3));
+    (void)scratch.put(describe("a3"), counting, regions);
+    const std::size_t first_read = counting.pieces / 2;
+
+    // The third image needs room: a1 is evicted, then the source asks to stop in the second read.
+    now_ms += 1000;
+    PieceSource stopping(image(3), first_read + 1);
+    const auto put = store.put(describe("a3"), stopping, regions);
+    check(stopping.finished && put.evicted_images == 1 && !store.find("a1") && store.find("a2") &&
+              store.find("a3"),
+          "a put that evicted an image for its room was stopped, or did not evict the oldest");
+    check(store.load("a3").value_or(std::vector<std::uint8_t>{}) == image(3),
+          "the image written after evicting for room differs");
+    check(store.stats().put_failures == 0, "the put that evicted for room was counted as a failure");
+}
+
 void test_sibling_stores_check_the_volume_one_at_a_time() {
     TempDirectory root;
     const fs::path first_directory  = root.path() / "context-store";
@@ -4005,9 +4504,12 @@ int main() {
     test_remote_holds_compressed_objects_and_other_forms_interoperate();
     test_hash();
     test_session_invalidation_survives_restart();
+    test_streamed_session_retirement();
     test_image_id();
     test_load_into_a_reused_buffer();
     test_round_trip();
+    test_put_from_a_source();
+    test_a_put_that_evicted_for_room_is_not_stopped();
     test_incremental_put_writes_only_new_chunks();
     test_restart_recovers_images();
     test_corruption_is_a_miss_and_removed();
@@ -4022,6 +4524,17 @@ int main() {
     test_repair_does_not_republish_a_retired_manifest();
     test_touch_does_not_refresh_a_present_retired_manifest();
     test_queued_upload_of_a_retired_version_is_dropped();
+    test_restart_before_the_upload_still_retires_superseded_versions();
+    test_a_damaged_retirement_record_is_dropped();
+    test_a_failed_manifest_upload_leaves_its_fences();
+    test_a_rewrite_after_a_failed_upload_blocks_what_it_still_owes();
+    test_a_retirement_block_outlasts_the_bookkeeping_horizon();
+    test_a_put_whose_record_cannot_be_written_supersedes_nothing();
+    test_a_failed_upload_keeps_what_it_owes_blocked_until_the_retry();
+    test_a_restart_removes_a_retired_version_still_held();
+    test_a_failed_fetch_of_a_local_write_expires();
+    test_a_running_upload_keeps_what_it_owes_blocked();
+    test_a_dropped_upload_releases_what_nothing_else_owes();
     test_remote_requests_are_abandoned_at_the_deadline();
     test_the_refresh_queued_at_start_can_be_turned_off();
     test_remote_only_manifests_are_bounded_by_max_bytes();

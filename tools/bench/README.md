@@ -628,7 +628,7 @@ python3 tools/bench/run_chat_decode.py --prompts bench/fixtures/chat_prompts.jso
 ```
 
 The prompt file is one JSON object per line with a `prompt` string. The comparisons in
-[docs/performance.md](../../docs/performance.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode)
+[docs/performance.md](../../docs/performance/measurement-log.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode)
 use the eight thinking-off prompts of syv-ai/qwen38-27b-rtx3090's `bench/prompts_real.jsonl`, which
 is that project's file and is not vendored here. `bench/fixtures/chat_prompts.jsonl` is this
 repository's own set of 24 mixed prompts (code in eight languages, prose, maths, translation and
@@ -780,7 +780,9 @@ could not start (unreachable server, `/v1/models` refused, `--images` with no us
   `stalls` entry with `kind: "queue"`.
 - **Memory growth:** the median of the last fifth of the second half of the run minus the median of its
   first fifth is above `--rss-growth-mib` (512). Fewer than 4 samples gives no verdict (the report says so).
-- **Server gone:** `/v1/load`, `/metrics` and `/slots` all fail 3 sampling rounds in a row.
+- **Server gone:** `/v1/load`, `/metrics` and `/slots` all fail 3 sampling rounds in a row. A run that
+  ends on a failed round keeps sampling until the server answers or the third round fails, so a death in the
+  last seconds still counts.
 - **Harness error:** an exception in a sampler step is recorded in `harness_errors` and fails the run instead of
   silently ending the sampling.
 

@@ -49,6 +49,18 @@ ninfer_add_test(ninfer_qwen4_exp_endpoint_room_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_endpoint_room.cpp"
   LIBRARIES ninfer_core)
 
+# Host only, header only: a lone lane's lazily grown KV extent (issue #765): what a request takes at
+# admission and how far it grows before each decode round or forced step.
+# Host only, header only: a round's token log-probabilities split into its rows' entries (logprobs /
+# top_logprobs): one column per plain row, a verification row's licensed columns from its own window.
+ninfer_add_test(ninfer_qwen4_exp_logprobs_rows_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_logprobs_rows.cpp"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_qwen4_exp_lazy_kv_extent_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lazy_kv_extent.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_qwen4_exp_ngram_volume_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_volume.cpp"
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
@@ -92,11 +104,10 @@ ninfer_add_test(ninfer_qwen4_exp_vision_engine_real_test
   LIBRARIES ninfer_engine ninfer_model_loading ninfer_core)
 set_tests_properties(ninfer_qwen4_exp_vision_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
-# Host only: the expert cache (LFRU against the replay tool's decisions, frames, the controller and
-# the warm-start state file) and the startup memory plans (RAM ledger, VRAM sizing, control law).
+# Host only: the expert cache (frames, the controller and the warm-start state file) and the startup
+# memory plans (RAM ledger, VRAM sizing, control law).
 ninfer_add_test(ninfer_qwen4_exp_expert_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_cache.cpp"
-  NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
 
 # Host only: partial RAM residency's bookkeeping (--partial-ram-residency): a layer's RAM slots, the
@@ -163,6 +174,13 @@ ninfer_add_test_variant(ninfer_qwen4_exp_resident_resume_mtp_test
   ninfer_qwen4_exp_engine_real_test --resident --mtp 3)
 set_tests_properties(ninfer_qwen4_exp_resident_resume_mtp_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# GPU, real artifact with the MTP drafter (skips otherwise): lazy_kv_growth, the engine test's --lazy-kv
+# mode (issue #765). An uncapped request on a lone lane grows its KV part-way through decode (MTP
+# verifications included) and matches the same request capped, token for token.
+ninfer_add_test_variant(ninfer_qwen4_exp_lazy_kv_real_test
+  ninfer_qwen4_exp_engine_real_test --lazy-kv --mtp 2)
+set_tests_properties(ninfer_qwen4_exp_lazy_kv_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # GPU, real artifact (skips otherwise): endpoint_room_check, the engine test's --endpoint-room mode. A
 # 40-turn chat through the frontend on a 512 MiB (the minimum) Host tier never skips its endpoint, and the tier fills.
 ninfer_add_test_variant(ninfer_qwen4_exp_endpoint_room_real_test
@@ -191,6 +209,14 @@ set_tests_properties(
 ninfer_add_test_variant(ninfer_qwen4_exp_mtp_constrained_test
   ninfer_qwen4_exp_engine_real_test --mtp-constrained)
 set_tests_properties(ninfer_qwen4_exp_mtp_constrained_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# GPU, real artifact with the MTP drafter (skips otherwise): logprobs_check, the engine test's --logprobs mode.
+# Greedy requests with logprobs / top_logprobs under plain rounds, two plain lanes, MTP, MTP with n-gram copies and
+# MTP batched over two lanes (--mtp-rows-verify), and DFlash2 with --dflash2 DIR: one entry per generated token, each
+# the model's most likely token, alternatives best first, and the ids unchanged by asking.
+ninfer_add_test_variant(ninfer_qwen4_exp_logprobs_real_test
+  ninfer_qwen4_exp_engine_real_test --logprobs)
+set_tests_properties(ninfer_qwen4_exp_logprobs_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact with the MTP drafter (skips otherwise): ngram_exact, the engine test's --ngram-exact mode.
 # "Return this file" with --ngram-draft-tokens 15 beside MTP, from the prompt and from a numbered tool result
@@ -297,11 +323,20 @@ ninfer_add_test(ninfer_qwen4_exp_steering_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_steering.cpp"
   LIBRARIES ninfer_model_loading)
 
-# Host only: the LoRA adapter loader (--lora NAME=DIR on Qwen3.8-Flash-Next) on a small geometry: the
-# three targets, the GDN out_proj's value-head reorder, the routed ablation, the digest, every refusal.
+# Host only: the LoRA adapter loader (--lora NAME=DIR on the Qwen4Exp models) on a small geometry: the
+# three layer targets and lm_head, the GDN out_proj's value-head reorder, the routed ablation, the
+# digest, every refusal.
 ninfer_add_test(ninfer_qwen4_exp_lora_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora.cpp"
   LIBRARIES ninfer_model_loading ninfer::json)
+
+# GPU, no artifact: the lm_head LoRA site at Qwen4-35B-A3B's head shape (hidden 2048, vocabulary
+# 248,320). Synthetic PEFT head adapters through the loader, the device table and the head call: each
+# selected column's FP32 logits move by (alpha / r) * B (A h) against FP64, an unselected one keeps its
+# bits; decode rows and verification rounds, eager and from a graph replayed with another selection.
+ninfer_add_test(ninfer_qwen4_exp_lora_head_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_head.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_model_loading ninfer_core)
 
 # GPU, real artifact (skips without NINFER_TEST_QWEN4EXP_ARTIFACT and NINFER_TEST_STEERING_VECTOR, a
 # GGUF control vector for the model): refusal steering (--graft NAME=PATH) through the Engine. The
@@ -314,9 +349,11 @@ ninfer_add_test(ninfer_qwen4_exp_steering_real_test
 set_tests_properties(ninfer_qwen4_exp_steering_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # GPU, real artifact (skips without NINFER_TEST_QWEN4EXP_ARTIFACT and NINFER_TEST_FLASH_NEXT_LORA, a
-# PEFT adapter directory for the model): LoRA adapters (--lora NAME=DIR) through the Engine. A zero
-# adapter is bitwise the base model; the real one changes the ids, per row and per cache identity,
-# and on a long prompt (its default --max-context 16384 runs those checks).
+# PEFT adapter directory for the model; Flash-Next or Qwen4-35B-A3B, layer or lm_head adapters):
+# LoRA adapters (--lora NAME=DIR) through the Engine. A zero adapter is bitwise the base model; the
+# real one changes the ids, per row and per cache identity, and on a long prompt (its default
+# --max-context 16384 runs those checks). A head-only multilingual adapter needs --question in
+# another language and --paragraphs 2 to show an effect.
 ninfer_add_test(ninfer_qwen4_exp_lora_real_test
   STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_real.cpp"

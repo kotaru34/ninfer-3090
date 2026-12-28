@@ -11,6 +11,7 @@
 // image belongs to exactly one checkpoint.
 
 #include "core/host_gather.h"
+#include "core/registered_host_buffer.h"
 #include "models/qwen3_5/program/prefix_identity.h"
 #include "models/qwen3_5/program/program.h"
 #include "ninfer/types.h"
@@ -154,7 +155,9 @@ private:
 
     std::uint32_t slabs_;
     std::size_t slab_bytes_;
-    void* memory_ = nullptr;
+    std::unique_ptr<RegisteredHostBuffer> registered_memory_;
+    void* memory_ = nullptr; // CPU and cudaMemcpy address
+    void* mapped_memory_ = nullptr; // gather kernel address
     // copy()'s descriptor sets: it takes an idle one (growing the pool up to kCopySets) rather than
     // wait on the host for a gather still queued behind a forward.
     static constexpr std::size_t kCopySets = 8;

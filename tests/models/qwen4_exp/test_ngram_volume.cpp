@@ -13,17 +13,26 @@
 // each column laid out here and handed to NgramHash::row_ids directly. And the prefetch
 // --ngram-prefetch does: the anchor column's rows read ahead are cached when verification reads
 // the whole window.
+//
+// ngram_table_from_header and read_ngram_volume_table: a volume holding the artifact's rows in
+// another row format the engine decodes (BF16 rows for an artifact converted with Q8_0 rows) is
+// adopted with the volume's own geometry; the artifact's own header gives back its table; another
+// table (row count or volume id), an unknown or undecodable format, a geometry that disagrees with
+// the format, a version 1 header, a short header, stray bytes in the header and a missing file are
+// refused.
 
 #include "models/qwen4_exp/frontend/ngram_hash.h"
 #include "models/qwen4_exp/program/ngram_rows.h"
 #include "models/qwen4_exp/program/ngram_volume.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -155,6 +164,87 @@ std::vector<std::uint32_t> ids_of(const q4::NgramHash& hash, const std::vector<s
     return ids;
 }
 
+q4::NgramTableConfig table_of(ninfer::QType format, std::uint32_t row_bytes, std::uint64_t rows) {
+    q4::NgramTableConfig table;
+    table.format         = format;
+    table.rows           = rows;
+    table.row_bytes      = row_bytes;
+    table.rows_per_block = kBlockBytes / row_bytes;
+    table.block_bytes    = kBlockBytes;
+    table.header_bytes   = 4096;
+    table.blocks         = (rows + table.rows_per_block - 1) / table.rows_per_block;
+    table.file_bytes     = table.header_bytes + table.blocks * kBlockBytes;
+    for (std::size_t i = 0; i < table.volume_id.size(); ++i) { table.volume_id[i] = static_cast<std::uint8_t>(i * 17); }
+    return table;
+}
+
+bool same_table(const q4::NgramTableConfig& a, const q4::NgramTableConfig& b) {
+    return a.format == b.format && a.rows == b.rows && a.row_bytes == b.row_bytes &&
+           a.rows_per_block == b.rows_per_block && a.block_bytes == b.block_bytes &&
+           a.header_bytes == b.header_bytes && a.blocks == b.blocks && a.file_bytes == b.file_bytes &&
+           a.volume_id == b.volume_id;
+}
+
+void check_volume_header() {
+    using ninfer::QType;
+    constexpr std::uint32_t kWidth     = 128;         // Qwen4-35B-A3B's PLE heads
+    constexpr std::uint64_t kTableRows = 160'003'584; // and its table
+    check(q4::ngram_row_bytes(QType::BF16, kWidth) == 256 && q4::ngram_row_bytes(QType::GGML_Q8_0, kWidth) == 136 &&
+              q4::ngram_row_bytes(QType::GGML_IQ4_NL, 160) == 90,
+          "row bytes of BF16, Q8_0 and IQ4_NL rows");
+    check(q4::ngram_row_bytes(QType::GGML_Q8_0, 100) == 0 && q4::ngram_row_bytes(QType::FP32, kWidth) == 0 &&
+              q4::ngram_row_bytes(QType::BF16, 0) == 0,
+          "no row bytes for partial blocks, FP32 rows or a zero width");
+
+    const q4::NgramTableConfig bound = table_of(QType::GGML_Q8_0, 136, kTableRows);
+    const q4::NgramTableConfig bf16  = table_of(QType::BF16, 256, kTableRows);
+    const auto adopted = q4::ngram_table_from_header(header_of(bf16, 2, "bf16"), bound, kWidth);
+    check(same_table(adopted, bf16), "a BF16 volume of the artifact's rows is adopted with its own geometry");
+    check(adopted.rows_per_block == 16 && adopted.blocks == 10'000'224 &&
+              adopted.file_bytes == 4096 + std::uint64_t{10'000'224} * 4096,
+          "the BF16 geometry of Qwen4-35B-A3B's table");
+    check(same_table(q4::ngram_table_from_header(header_of(bound, 2, "ggml_q8_0"), bound, kWidth), bound),
+          "the artifact's own volume gives back its table");
+
+    const auto refused_header = [&](const std::vector<std::byte>& header, const char* what) {
+        bool threw = false;
+        try {
+            (void)q4::ngram_table_from_header(header, bound, kWidth);
+        } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, std::string("refused: ") + what);
+    };
+    q4::NgramTableConfig other = bf16;
+    other.volume_id[3] ^= 1;
+    refused_header(header_of(other, 2, "bf16"), "another volume id");
+    refused_header(header_of(table_of(QType::BF16, 256, kTableRows + 1), 2, "bf16"), "another row count");
+    refused_header(header_of(bf16, 2, "bogus"), "an unknown row format");
+    refused_header(header_of(table_of(QType::FP32, 512, kTableRows), 2, "fp32"), "FP32 rows");
+    refused_header(header_of(bound, 2, "bf16"), "BF16 named over Q8_0 geometry");
+    refused_header(header_of(bf16, 1, "bf16"), "a version 1 header");
+    refused_header(std::vector<std::byte>(64), "a short header");
+    auto padded = header_of(bf16, 2, "bf16");
+    padded[60 + 6] = std::byte{'x'}; // after the name's NUL
+    refused_header(padded, "a format field that is not NUL-padded");
+    auto tail = header_of(bf16, 2, "bf16");
+    tail[4095] = std::byte{1};
+    refused_header(tail, "a non-zero header tail");
+
+    const auto path = std::filesystem::temp_directory_path() / "ninfer_ngram_volume_header_test.ngram";
+    {
+        const auto header = header_of(bf16, 2, "bf16");
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    }
+    check(same_table(q4::read_ngram_volume_table(path, bound, kWidth), bf16), "read_ngram_volume_table reads the header");
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+    bool threw = false;
+    try {
+        (void)q4::read_ngram_volume_table(path, bound, kWidth);
+    } catch (const std::runtime_error&) { threw = true; }
+    check(threw, "refused: a missing volume");
+}
+
 void check_window_rows() {
     const q4::NgramHash hash = make_hash();
     const std::vector<std::int32_t> history{10, 20, 30, 40, 50, 7, 60, 70};
@@ -210,6 +300,7 @@ void check_window_rows() {
 
 int main() {
     check_window_rows();
+    check_volume_header();
     const auto path = std::filesystem::temp_directory_path() / "ninfer_ngram_volume_test.ngram";
     try {
         const q4::NgramTableConfig table = make_volume(path);
@@ -365,6 +456,128 @@ int main() {
             check(volume.counters().ram - before.ram == in_ram, "every row of a held block is copied from RAM");
             check(volume.counters().reads - before.reads == on_disk.size(), "only the other blocks are read");
             check(rows_match(cold, read(volume, cold)), "the same rows again equal the oracle");
+        }
+
+        {
+            // borrow: the blocks after the held prefix live in RAM another owner lends (lent_ram.h). Two
+            // regions at odd addresses, the first with a part its owner uses already: rows in borrowed
+            // blocks are copied from RAM until the owner takes their chunk back, then read from the drive
+            // again. A taken part is overwritten here, as an owner would, so a row served from it fails
+            // the oracle.
+            q4::NgramVolume volume(path, table);
+            const std::uint64_t held = table.blocks / 8;
+            volume.hold_in_ram(held * kBlockBytes);
+            constexpr std::uint64_t kChunk = 512; // blocks, NgramVolume's borrowed chunk
+            std::vector<std::byte> first(20 * kChunk * kBlockBytes + 8192), second(9 * kChunk * kBlockBytes + 777);
+            q4::LentRam a(first.data() + 100, first.size() - 100, 3 * kBlockBytes + 5);
+            q4::LentRam b(second.data() + 1, second.size() - 1, 0);
+            q4::LentRam* const regions[] = {&a, nullptr, &b};
+            const std::uint64_t placed   = volume.borrow(regions, 26 * kChunk + 100);
+            // Region a holds 19 whole chunks above its taken part (20 chunks less a page or two), b the
+            // other 7 and the short one.
+            check(placed == 26 * kChunk + 100, "borrow places the blocks asked for when the regions have room");
+            check(volume.ram_blocks_wanted() == held + placed, "the borrowed blocks follow the held prefix");
+            bool threw = false;
+            try {
+                (void)volume.borrow(regions, kChunk);
+            } catch (const std::logic_error&) { threw = true; }
+            check(threw, "borrow is called once");
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (volume.ram_blocks_loaded() < held + placed && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            check(volume.ram_blocks_loaded() == held + placed, "the loader fills the held and the borrowed blocks");
+            std::mt19937 rng(20261210);
+            const auto draw = [&](std::size_t n) {
+                std::vector<std::uint32_t> rows(n);
+                for (auto& r : rows) { r = static_cast<std::uint32_t>(rng() % kRows); }
+                return rows;
+            };
+            auto rows = draw(6000);
+            std::uint64_t in_ram = 0;
+            for (const auto r : rows) { in_ram += r / kRowsPerBlock < held + placed; }
+            check(in_ram > 1500, "many rows lie in held or borrowed blocks");
+            auto before = volume.counters();
+            check(volume.uncached(rows) == rows.size() - in_ram, "uncached counts borrowed blocks as RAM");
+            check(rows_match(rows, read(volume, rows)), "rows from held, borrowed and drive blocks equal the oracle");
+            check(volume.counters().ram - before.ram == in_ram, "every row of a held or borrowed block is copied from RAM");
+
+            // The owner takes region a's first five chunks and a little more (the sixth chunk's first byte
+            // is then taken, so six chunks stop serving), and writes its own bytes there.
+            const std::uint64_t a_first = (reinterpret_cast<std::uintptr_t>(a.base) + a.taken.load() + 4095) / 4096 * 4096 -
+                                          reinterpret_cast<std::uintptr_t>(a.base);
+            const std::uint64_t end     = a_first + 5 * kChunk * kBlockBytes + 10;
+            a.take(end);
+            std::memset(a.base, 0xA5, end);
+            check(volume.ram_blocks_loaded() == held + placed - 6 * kChunk, "taken chunks no longer count as loaded");
+            rows = draw(6000);
+            in_ram = 0;
+            std::uint64_t taken_rows = 0;
+            for (const auto r : rows) {
+                const std::uint64_t block = r / kRowsPerBlock;
+                const bool taken          = block >= held && block < held + 6 * kChunk;
+                taken_rows += taken;
+                in_ram += block < held + placed && !taken;
+            }
+            check(taken_rows > 100, "rows lie in the chunks taken back");
+            before = volume.counters();
+            check(rows_match(rows, read(volume, rows)), "rows of chunks taken back are read from the drive again");
+            // Rows a previous call cached are hits, the others of RAM blocks are copies.
+            check(volume.counters().ram - before.ram <= in_ram && volume.counters().ram - before.ram > in_ram / 2,
+                  "only the blocks still lent serve from RAM");
+
+            // The owner keeps taking and overwriting while rows are read: every row still equals the oracle.
+            std::atomic<bool> stop{false};
+            std::thread owner([&] {
+                std::uint64_t at = end, b_at = 0;
+                while (!stop.load()) {
+                    at   = std::min<std::uint64_t>(at + 37 * 1024, a.bytes);
+                    b_at = std::min<std::uint64_t>(b_at + 11 * 1024, b.bytes / 2);
+                    const std::uint64_t a_was = a.taken.load(), b_was = b.taken.load();
+                    a.take(at);
+                    std::memset(a.base + a_was, 0x5A, at - a_was);
+                    b.take(b_at);
+                    std::memset(b.base + b_was, 0x3C, b_at - b_was);
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
+                }
+            });
+            bool all = true;
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            for (int round = 0; round < 60 || (a.taken.load() < a.bytes && std::chrono::steady_clock::now() < limit); ++round) {
+                rows = draw(4000);
+                all  = all && rows_match(rows, read(volume, rows));
+            }
+            stop.store(true);
+            owner.join();
+            check(all, "rows read while the owner takes its RAM back equal the oracle");
+            check(a.taken.load() == a.bytes, "the owner took the whole first region during the reads");
+            volume.return_borrowed();
+            std::memset(b.base, 0x77, b.bytes);
+            rows = draw(3000);
+            check(rows_match(rows, read(volume, rows)), "after return_borrowed no row comes from the regions");
+        }
+
+        {
+            // A region its owner took back before the loader reached it is skipped, not loaded into.
+            q4::NgramVolume volume(path, table);
+            constexpr std::uint64_t kChunk = 512;
+            std::vector<std::byte> memory(6 * kChunk * kBlockBytes);
+            q4::LentRam region(memory.data(), memory.size(), 0);
+            std::unique_lock hold(region.writing); // the loader cannot start on the region yet
+            q4::LentRam* const regions[] = {&region};
+            const std::uint64_t placed   = volume.borrow(regions, ~std::uint64_t{0});
+            check(placed >= 4 * kChunk && placed <= 6 * kChunk, "borrow without hold_in_ram places whole chunks");
+            region.taken.store(memory.size()); // as take() would, which waits for `writing`
+            std::memset(memory.data(), 0xEE, memory.size());
+            hold.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            bool untouched = true;
+            for (const auto byte : memory) { untouched = untouched && byte == std::byte{0xEE}; }
+            check(untouched, "the loader writes nothing into a region taken back");
+            check(volume.ram_blocks_loaded() == 0, "no block of a taken region counts as loaded");
+            std::vector<std::uint32_t> rows(2000);
+            for (std::size_t i = 0; i < rows.size(); ++i) { rows[i] = static_cast<std::uint32_t>(i * 7); }
+            check(rows_match(rows, read(volume, rows)), "its rows are read from the drive");
         }
 
         {

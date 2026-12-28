@@ -514,9 +514,9 @@ int run_fp8_target() {
 
     int failures = 0;
     for (auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8}) {
-        const std::string tag =
-            policy == ops::LinearPolicy::A16Only ? "attn_input_proj FP8 A16" : "attn_input_proj FP8 A8";
-        std::size_t peak = 0;
+        const std::string tag = policy == ops::LinearPolicy::A16Only ? "attn_input_proj FP8 A16"
+                                                                     : "attn_input_proj FP8 A8";
+        std::size_t peak      = 0;
         for (int t = 1; t <= 128; ++t) {
             peak = std::max(peak, ops::attn_input_proj_workspace_capacity_bytes(
                                       QType::FP8_E4M3FN_ROW_BF16, kRows, kHidden, policy, t, t));
@@ -587,6 +587,67 @@ int run_q8_target() {
     for (const std::int32_t tokens : {1, 2, 17, 48, 64, 65, 129}) {
         failures += run_q8_target_case(parent, tokens);
     }
+    return failures;
+}
+
+// MiniCPM5's Q8 segmented parent [8704, 2048] (row counts [4096, 256, 4096, 256]): exercise both
+// sides of the Volta direct-output boundary using the engine's prepared weights.
+int run_minicpm_segmented() {
+    constexpr std::int32_t kHidden  = 2048;
+    constexpr std::int32_t kQRows   = 4096;
+    constexpr std::int32_t kKvRows  = 256;
+    constexpr std::int32_t kParent  = 8704;
+    DevicePackedWeight parent(
+        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, kParent, kHidden, 401U));
+    const auto physical = physical_parent(parent.view());
+    const auto qw       = rows(physical, 0, kQRows), kw = rows(physical, kQRows, kKvRows);
+    const auto gw       = rows(physical, kQRows + kKvRows, kQRows);
+    const auto vw       = rows(physical, 2 * kQRows + kKvRows, kKvRows);
+    const auto prepared = ops::prepare_attn_input_proj_weights({qw}, {kw}, {gw}, {vw});
+    const auto& single  = std::get<ops::SingleProjectionWeight>(prepared);
+    int failures        = 0;
+    for (const std::int32_t tokens : {1, 2, 3, 4, 5, 7, 8, 9, 23, 128, 129}) {
+        const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 401U + tokens);
+        const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+        DeviceBuffer device_activation                   = to_device(activation_bits);
+        const auto capacity = ops::attn_input_proj_workspace_capacity_bytes(
+            QType::Q8_G32_FP16, kParent, kHidden, single.policy, tokens, tokens);
+        GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
+        DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
+        GuardedBf16Tensor query(kQRows, tokens), gate(kQRows, tokens), key(kKvRows, tokens),
+            value(kKvRows, tokens);
+        Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
+        Tensor q = query.tensor(), g = gate.tensor(), k = key.tensor(), v = value.tensor();
+        DeviceContext device;
+        const auto project = [&] {
+            ops::attn_input_proj(x, single.weight, q, g, k, v, single.policy, workspace,
+                                 device.stream);
+        };
+        if (tokens == 4 || tokens == 5 || tokens == 8) {
+            DecodeGraphDefinition definition;
+            DecodeGraphExecutable graph;
+            cuda_synchronize();
+            definition.capture(device.stream, project);
+            graph.instantiate(definition);
+            graph.launch(device.stream);
+            cuda_synchronize(device.stream);
+        } else {
+            project();
+            cuda_synchronize(device.stream);
+        }
+        const std::string suffix = " MiniCPM5 segmented Q8 T=" + std::to_string(tokens);
+        failures += verify_output("attn q" + suffix, query, parent.host, 0, kQRows, activation,
+                                  kHidden, tokens);
+        failures += verify_output("attn k" + suffix, key, parent.host, kQRows, kKvRows, activation,
+                                  kHidden, tokens);
+        failures += verify_output("attn gate" + suffix, gate, parent.host, kQRows + kKvRows, kQRows,
+                                  activation, kHidden, tokens);
+        failures += verify_output("attn value" + suffix, value, parent.host,
+                                  2 * kQRows + kKvRows, kKvRows, activation, kHidden, tokens);
+        failures += verify_preserved("attn x" + suffix, device_activation, activation_bits);
+        failures += scratch.verify_guards("attn scratch" + suffix);
+    }
+    failures += parent.verify_preserved("attn MiniCPM5 parent weight");
     return failures;
 }
 
@@ -663,18 +724,23 @@ int run_q8_companion() {
     return failures;
 }
 
-int run_q8_dflash2() {
-    constexpr int kHidden = 5120;
+// Hidden 5120 is Qwen3.8-27B's drafter, 6656 Muse Glimmer 1.5's; the two share every route.
+int run_q8_dflash2_hidden(int hidden, const char* profile, std::uint32_t seed) {
     DevicePackedWeight parent(
-        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 6144, kHidden, 313U));
+        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 6144, hidden, seed));
     int failures = 0;
     for (int tokens = 1; tokens <= 128; ++tokens)
-        failures += run_q8_qkv_case(parent, kHidden, "DFlash2", tokens);
+        failures += run_q8_qkv_case(parent, hidden, profile, tokens);
     for (int tokens : {129, 192, 193, 1024})
-        failures += run_q8_qkv_case(parent, kHidden, "DFlash2", tokens);
+        failures += run_q8_qkv_case(parent, hidden, profile, tokens);
     for (int tokens : {1, 8, 16, 48, 49, 53, 54, 63, 64, 65, 96, 97, 112, 127, 128, 129})
-        failures += run_q8_qkv_case(parent, kHidden, "DFlash2", tokens, true, 31);
+        failures += run_q8_qkv_case(parent, hidden, profile, tokens, true, 31);
     return failures;
+}
+
+int run_q8_dflash2() {
+    return run_q8_dflash2_hidden(5120, "DFlash2", 313U) +
+           run_q8_dflash2_hidden(6656, "DFlash2 hidden 6656", 317U);
 }
 
 int run_weight_inputs() {
@@ -711,6 +777,13 @@ int main(int argc, char** argv) {
         std::cerr << "usage: ninfer_attn_input_proj_test [--dflash2-only|--weight-inputs-only]\n";
         return 2;
     }
+#if defined(NINFER_SM70)
+    if (ops::attn_input_proj_workspace_capacity_bytes(
+            QType::Q8_G32_FP16, 8704, 2048, ops::LinearPolicy::A16Only, 1, 1) != 0) {
+        std::cerr << "single-token Q8 attention projection must run without scratch\n";
+        return 1;
+    }
+#endif
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
@@ -726,6 +799,7 @@ int main(int argc, char** argv) {
         failures += run_nvfp4_target();
         failures += run_fp8_target();
         failures += run_q8_target();
+        failures += run_minicpm_segmented();
         failures += run_q8_companion();
     }
     failures += run_q8_dflash2();

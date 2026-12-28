@@ -34,7 +34,7 @@ and it needs this fork's executables, **built after v0.24.0** (see Run it).
 **Speed on one RTX 3090** (five-prompt greedy mean, 600 tokens, 315 W): **269.3 tok/s** with RadixArk's DFlash2
 drafter beside MTP (276.6 over six prompts), **248.6** with MTP alone and **171.4** with no drafts.
 Per prompt and the comparison with other engines' reported figures are below and in the
-[comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06);
+[comparison](https://github.com/ashalliants/ninfer-3090/blob/master/docs/performance/measurement-log.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06);
 their figures are their own, from other machines and prompts, and were not re-run.
 
 ## What the conversion does
@@ -59,6 +59,11 @@ Every value is stored as the source holds it, with the one exception below.
   the same GGUF. The artifact is bound to this volume's id and the server refuses any other. It is a
   separate 11.7 GB file, read on every prompt.
 - **No vision tower.** This conversion was run without Unsloth's `mmproj`, so the file takes text only.
+  To add images, graft Unsloth's `mmproj-BF16.gguf` onto it with `python -m tools.convert.add_mmproj BASE
+  MMPROJ OUT` (it writes a new 21.8 GB file; give its n-gram volume the new name, `OUT.ngram`) and serve
+  it with `--vision`. With `--partial-ram-residency` images encode in a 512 MiB VRAM buffer taken from the
+  expert cache, and photos above about 6.8 megapixels are downscaled to fit it (run on an RTX 3090 under
+  WSL, from the first release after v0.25.0).
 
 ## Files
 

@@ -35,6 +35,11 @@ struct RoundStateSpec {
     // MTP: some batch width decodes without drafting (SpeculativeOptions::mtp_batch_drafts), so the
     // ordinary decode frame is allocated beside the MTP one.
     bool mtp_plain_rounds = false;
+    // DFlash2 tree verification (ninfer/ops/draft_tree.h): the tree's parents, ancestor masks,
+    // accepted path and tree-row flags are allocated beside the frame.
+    bool draft_tree = false;
+    // A single MiniCPM5 lane can reuse the ordinary buffers for a copy window.
+    std::uint32_t lookup_width = 0;
 };
 
 inline constexpr std::uint32_t kScoreDecodeMaximumWidth = 16;
@@ -73,6 +78,7 @@ constexpr std::array<std::int32_t, kMaximumConcurrency> unselected_rows() {
 // Stable pinned/device transfer format for ordinary decode. The full fixed-size object is copied
 // once per round; only its exact-B prefixes are consumed by the model schedule.
 struct OrdinaryDecodeIngress {
+    std::int32_t lookup_width = 0;
     std::array<TokenId, kMaximumConcurrency> tokens{};
     std::array<std::int32_t, kMaximumConcurrency> cache_positions{};
     std::array<std::int32_t, kMaximumConcurrency> rope_positions{};
@@ -238,6 +244,10 @@ struct DFlashDecodeStateLayout {
     TensorRegion target_logits;
     TensorRegion target_hidden;
     TensorRegion target_continuation_hidden;
+    std::optional<TensorRegion> tree_parents;
+    std::optional<TensorRegion> tree_masks;
+    std::optional<TensorRegion> tree_path;
+    std::optional<TensorRegion> tree_rows;
 };
 
 struct RoundStateLayout {
@@ -262,6 +272,7 @@ struct RoundStateLayout {
 };
 
 struct OrdinaryDecodeState {
+    Tensor lookup_width;
     DeviceSpan ingress;
     DeviceSpan egress;
     Tensor tokens;
@@ -382,6 +393,11 @@ struct MtpDecodeState {
     // tensor contiguous at k + 1 columns (k drafts, k - 1 AR steps, at least one) a row. The host
     // stages and reads such a round at those strides; nothing in the frame outlives its round.
     [[nodiscard]] MtpDecodeState narrowed(std::uint32_t k) const;
+    // The same, for a round that verifies `verify_drafts` drafts (verify_drafts + 1 columns) and
+    // proposes `proposal_drafts` for the next round: an n-gram copy round verifies the copy
+    // window and proposes the batch's MTP window. narrowed(k) is verification_view(k, k).
+    [[nodiscard]] MtpDecodeState verification_view(std::uint32_t verify_drafts,
+                                                   std::uint32_t proposal_drafts) const;
 };
 
 struct DFlashDecodeState {
@@ -422,6 +438,12 @@ struct DFlashDecodeState {
     Tensor target_logits;
     Tensor target_hidden;
     Tensor target_continuation_hidden;
+    // Tree verification only (empty otherwise): parents I32 [K,B], ancestor masks I64 [K+1,B],
+    // the accepted path I32 [K+1,B] and the rows that took a tree I32 [B].
+    Tensor tree_parents;
+    Tensor tree_masks;
+    Tensor tree_path;
+    Tensor tree_rows;
 
     DFlashDecodeState() = default;
     DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,

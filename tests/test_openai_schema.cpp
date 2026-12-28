@@ -530,6 +530,18 @@ int test_tools() {
     int failures                      = 0;
     Json body                         = base_request();
     body["tools"]                     = Json::array({function_tool()});
+    auto native_limits = limits();
+    native_limits.chat_tool_default = ninfer::ToolConstraintMode::Automatic;
+    const auto native = [&] { return parse_chat_completion_request(body, native_limits).generation; };
+    failures += check(!native().constrains_tools() && options(native()).output.preserve_special_tokens &&
+                          prompt(native()).options.tool_jsons.size() == 1,
+                      "native tool markup must be rendered and reach the parser");
+    body["tool_constraints"] = "basic";
+    failures += check(native().constrains_tools(), "explicit basic overrides the native default");
+    body.erase("tool_constraints");
+    body["tool_choice"] = "required";
+    failures += check(native().constrains_tools(), "required choice still constrained");
+    body.erase("tool_choice");
     const OpenAIChatRequest automatic = parse(body);
     failures += check(automatic.generation.uses_tools(), "function tools default to auto");
     failures += check(automatic.generation.constrains_tools() &&
@@ -1150,7 +1162,11 @@ int test_stops_and_ranges() {
         check(api_error([&] { (void)parse(body); }).param == "stop", "empty stop string rejected");
 
     body                                  = base_request();
-    body["top_k"]                         = 21;
+    body["top_k"]                         = 64;
+    const GenerationRequest widest_top_k  = parse(body).generation;
+    failures += check(options(widest_top_k).execution.sampling.top_k == 64,
+                      "the widest top_k (64) reaches the Engine");
+    body["top_k"]                         = 65;
     const GenerationRequest invalid_top_k = parse(body).generation;
     failures += check(api_error([&] { (void)options(invalid_top_k); }).param == "top_k",
                       "Engine translator owns sampler value range");

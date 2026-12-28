@@ -5,6 +5,7 @@
 #include "models/qwen3_5/execution/value_centring.h"
 
 #include "core/weight_view.h"
+#include "ninfer/card_profile.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -87,8 +88,7 @@ public:
     // kernels: the route opens only from the prefill gate (ops::cublas_prefill_min_tokens).
     // NINFER_SM70_Q8_PREFILL_CUBLAS=0 keeps the projections on their own kernels.
     void q8_prefill_route(LinearParameters& p, std::int32_t n, std::int32_t k) const {
-#if defined(NINFER_SM70)
-        static const bool enabled = [] {
+        static const bool enabled = kCardProfile.projection_prefill_cublas && [] {
             const char* value = std::getenv("NINFER_SM70_Q8_PREFILL_CUBLAS");
             return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
         }();
@@ -97,9 +97,6 @@ public:
             p.weight.n == n && p.weight.k == k) {
             p.policy = ops::LinearPolicy::AllowPrefillCublas;
         }
-#else
-        (void)p; (void)n; (void)k;
-#endif
     }
 
     // The input projections are the separable half of the trade, as for the split parents: they
@@ -118,8 +115,7 @@ public:
     // verify keep their kernels: the route opens only from the prefill gate. Covers the MLP and the
     // output projections; NINFER_SM70_FP_PREFILL_CUBLAS=0 keeps them on their own kernels.
     void fp_prefill_route(LinearParameters& p) const {
-#if defined(NINFER_SM70)
-        static const bool enabled = [] {
+        static const bool enabled = kCardProfile.projection_prefill_cublas && [] {
             const char* value = std::getenv("NINFER_SM70_FP_PREFILL_CUBLAS");
             return value == nullptr || *value == '\0' || std::strcmp(value, "0") != 0;
         }();
@@ -128,9 +124,6 @@ public:
             (p.weight.qtype == QType::NVFP4 || p.weight.qtype == QType::FP8_E4M3FN_ROW_BF16)) {
             p.policy = ops::LinearPolicy::AllowPrefillCublas;
         }
-#else
-        (void)p;
-#endif
     }
 
     // The attention and GDN input parents, which also honour --no-prefill-cublas-projections.
@@ -220,9 +213,15 @@ public:
 
     FfnParameters ffn(const BlockWeights& w) const {
         if (const auto* d = std::get_if<DenseWeights>(&w.ffn)) { return dense(*d); }
-        const auto& moe = std::get<MoeWeights>(w.ffn);
-        if (std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok != 8) {
+        const auto& moe     = std::get<MoeWeights>(w.ffn);
+        const auto& text    = model_.config().text;
+        const auto& moe_cfg = std::get<MoeConfig>(text.ffn);
+        const bool minicpm  = text.architecture == Architecture::MiniCPM5;
+        if (!minicpm && moe_cfg.num_experts_per_tok != 8) {
             throw std::invalid_argument("SparseMoe implements top-8 routing");
+        }
+        if (minicpm && moe_cfg.num_experts_per_tok != 16) {
+            throw std::invalid_argument("MiniCPM5 SparseMoe implements top-16 routing");
         }
         std::vector<ops::WeightInput> gate_up, down;
         gate_up.reserve(2 * moe.experts.size());
@@ -233,6 +232,18 @@ public:
             down.push_back(model_.input(expert.down));
         }
         return with_context(model_.weight(moe.router).name, [&] {
+            if (minicpm) {
+                // Sigmoid+bias routing (selection by sigmoid+bias, weights normalized and scaled)
+                // with an ungated shared expert: no shared-score row is consumed.
+                static const WeightView empty_view{};
+                const ops::SparseMoeRouting routing{static_cast<std::int32_t>(moe_cfg.num_experts),
+                                                    static_cast<std::int32_t>(moe_cfg.num_experts_per_tok),
+                                                    text.minicpm5->routed_scaling_factor, true, false};
+                return ops::prepare_sparse_moe_weights(
+                    model_.input(moe.router), ops::WeightInput{empty_view}, gate_up, down,
+                    model_.input(moe.shared.gate), model_.input(moe.shared.up),
+                    model_.input(moe.shared.down), tensor(moe.router_bias), routing);
+            }
             return ops::prepare_sparse_moe_weights(
                 model_.input(moe.router), model_.input(moe.shared_score), gate_up, down,
                 model_.input(moe.shared.gate), model_.input(moe.shared.up),
@@ -244,6 +255,8 @@ public:
         BlockParameters out;
         out.input_norm          = tensor(w.input_norm);
         out.post_attention_norm = tensor(w.post_attention_norm);
+        if (w.attention_output_norm != WeightId{}) { out.attention_output_norm = tensor(w.attention_output_norm); }
+        if (w.ffn_output_norm != WeightId{}) { out.ffn_output_norm = tensor(w.ffn_output_norm); }
         out.ffn                 = ffn(w);
         if (const auto* a = std::get_if<AttentionWeights>(&w.mixer)) {
             LinearParameters attention_output = rotated_linear(a->output);
@@ -259,8 +272,10 @@ public:
             fp_prefill_route(attention_output);
             fp_prefill_route(attention_projection);
             q8_prefill_route(attention_projection, 9216, 2048);
-            out.mixer = AttentionParameters{std::move(attention_projection), tensor(a->query_norm),
-                                            tensor(a->key_norm), std::move(attention_output)};
+            // Glimmer's weightless query/key norms leave both tensors empty.
+            const auto optional = [&](WeightId id) { return id == WeightId{} ? Tensor{} : tensor(id); };
+            out.mixer = AttentionParameters{std::move(attention_projection), optional(a->query_norm),
+                                            optional(a->key_norm), std::move(attention_output)};
             out.projection_prefetch =
                 prefetch(std::get<AttentionParameters>(out.mixer).projection, a->query);
         } else {
@@ -353,7 +368,8 @@ public:
     VisionParameters vision(const VisionWeights& w) const {
         VisionParameters out;
         out.patch_embedding      = linear(w.patch_embedding);
-        out.patch_embedding_bias = tensor(w.patch_embedding_bias);
+        if (w.patch_embedding_bias) { out.patch_embedding_bias = tensor(*w.patch_embedding_bias); }
+        if (w.pre_norm) { out.pre_norm = norm(*w.pre_norm); }
         out.position_embedding   = tensor(w.position_embedding);
         out.layers.reserve(w.layers.size());
         for (std::size_t i = 0; i < w.layers.size(); ++i) {
@@ -382,8 +398,9 @@ public:
         out.merger_norm     = norm(w.merger_norm);
         out.merger_fc1      = linear(w.merger_fc1);
         out.merger_fc2      = linear(w.merger_fc2);
-        out.merger_fc1_bias = tensor(w.merger_fc1_bias);
-        out.merger_fc2_bias = tensor(w.merger_fc2_bias);
+        if (w.merger_fc1_bias) { out.merger_fc1_bias = tensor(*w.merger_fc1_bias); }
+        if (w.merger_fc2_bias) { out.merger_fc2_bias = tensor(*w.merger_fc2_bias); }
+        if (w.projection) { out.projection = linear(*w.projection); }
         return out;
     }
 

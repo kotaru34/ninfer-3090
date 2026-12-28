@@ -380,6 +380,23 @@ CheckpointImage ProgramImpl::export_checkpoints(std::span<const CheckpointHandle
                                                 const std::optional<PreparedSessionKey>& session,
                                                 std::string_view binding,
                                                 std::vector<std::uint8_t> buffer) const {
+    return export_or_size(handles, session, binding, std::move(buffer), nullptr);
+}
+
+std::uint64_t ProgramImpl::checkpoint_image_bytes(std::span<const CheckpointHandle> handles,
+                                                  const std::optional<PreparedSessionKey>& session,
+                                                  std::string_view binding) const {
+    std::uint64_t size = 0;
+    (void)export_or_size(handles, session, binding, {}, &size);
+    return size;
+}
+
+// The export, or with `size_only` its size: the tables and the header are built the same way, and
+// the size is the header's plus the pages, states and checksum it would reserve.
+CheckpointImage ProgramImpl::export_or_size(std::span<const CheckpointHandle> handles,
+                                            const std::optional<PreparedSessionKey>& session,
+                                            std::string_view binding, std::vector<std::uint8_t> buffer,
+                                            std::uint64_t* size_only) const {
     if (context_transaction_ || pending_transaction_) {
         throw std::logic_error("checkpoints cannot be exported during a context transaction");
     }
@@ -551,6 +568,18 @@ CheckpointImage ProgramImpl::export_checkpoints(std::span<const CheckpointHandle
         writer.pod(point.key.digests[1]);
         writer.pod(point.key.identity_tag);
     }
+    const std::uint64_t total =
+        image.bytes.size() + text_table.handles.size() * static_cast<std::uint64_t>(config.text_page_stride) +
+        backend_table.handles.size() * static_cast<std::uint64_t>(config.backend_page_stride) +
+        states.size() * static_cast<std::uint64_t>(state_layout.image_bytes) + sizeof(std::uint64_t);
+    if (size_only) {
+        *size_only = total;
+        return {};
+    }
+    // The payload is sized in several steps below. Without this each step may grow the buffer to
+    // twice what it holds: a 1.5 GiB image then occupied 2.7 GiB, and the store's writer, which
+    // counts capacity, refused it after the whole copy (v0.26.0, v0.27.0).
+    image.bytes.reserve(static_cast<std::size_t>(total));
     const auto text_offset =
         writer.reserve(text_table.handles.size() * static_cast<std::size_t>(config.text_page_stride));
     const auto backend_offset = writer.reserve(

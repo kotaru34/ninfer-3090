@@ -13,7 +13,10 @@
 //      short/long alternations stay within the OS video-memory budget at every sample, and greedy
 //      ids repeat. --kv-cycle runs only this check.
 //
-//   ninfer_qwen4_exp_engine_real_test [TOKENS] [--generate N] [--max-context N] [--kv-cycle]
+//   4. --lazy-kv [--mtp K] runs only lazy_kv_growth (issue #765): an uncapped request on a lone lane
+//      grows its KV part-way through decode and matches the same request capped, token for token.
+//
+//   ninfer_qwen4_exp_engine_real_test [TOKENS] [--generate N] [--max-context N] [--kv-cycle] [--lazy-kv [--mtp K]]
 //
 // Graph allocation fault injection: one failed request, a healthy engine, actual cache shrink,
 // and repeatable greedy output after recovery (requires an elastic expert pool).
@@ -45,9 +48,15 @@
 // over K drafts; the two are refused together); each job also prints its acceptance.
 //
 // N-gram copy exactness mode (ngram_exact below): "return this file" from the prompt and from a numbered tool
-// result, with MTP 2 and --ngram-draft-tokens 15, gives plain greedy ids, with copies accepted, at most 7 a round.
+// result, with MTP 2 and --ngram-draft-tokens 15, gives plain greedy ids, with copies accepted, at most the
+// build's window a round (7; 15 on sm_70). NINFER_TEST_QWEN4EXP_LANES=N runs it on an N-lane Engine.
 //
 //   ninfer_qwen4_exp_engine_real_test --ngram-exact [--max-context N] [--generate N]
+//
+// Token log-probabilities mode (logprobs_check below): greedy logprobs / top_logprobs on every decode route (plain,
+// two plain lanes, MTP, MTP with n-gram copies, MTP batched over two lanes, DFlash2 with --dflash2 DIR).
+//
+//   ninfer_qwen4_exp_engine_real_test --logprobs [--dflash2 DIR] [--max-context N] [--generate N]
 //
 // MTP exactness mode: greedy output with MTP speculation must equal plain greedy output. One plain
 // Engine decodes every job, then one MTP Engine per depth K; the ids must be identical.
@@ -185,6 +194,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <exception>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -268,6 +279,17 @@ EngineOptions base_options(const std::string& artifact, std::uint32_t max_contex
     // Flash-Next load with no way to raise it. Harmless where the real limit is high enough:
     // cudaHostAlloc is the real test either way.
     options.flash_next.allow_unlocked_host_memory = true;
+    // NINFER_TEST_QWEN4EXP_PARTIAL_RAM=1: --partial-ram-residency for every Engine of the test. A host whose free
+    // RAM is below the expert bank's pinned size (a 64 GiB machine beside another model server: 1.2 GiB short on
+    // 2026-12-11) cannot start the Engine otherwise, and the checks compare runs of the same placement.
+    if (const char* partial = std::getenv("NINFER_TEST_QWEN4EXP_PARTIAL_RAM"); partial != nullptr && partial[0] == '1') {
+        options.flash_next.partial_ram_residency = true;
+    }
+    // NINFER_TEST_QWEN4EXP_LANES=N: every Engine of the test serves N lanes (its requests still run one at a time):
+    // the single-sequence rounds of a multi-lane Engine, with --ngram-exact their copy rounds.
+    if (const char* lanes = std::getenv("NINFER_TEST_QWEN4EXP_LANES"); lanes != nullptr && lanes[0] != '\0') {
+        options.max_concurrency = static_cast<std::uint32_t>(std::max(1, std::atoi(lanes)));
+    }
     return options;
 }
 
@@ -613,6 +635,54 @@ bool kv_cycle(const std::string& artifact, const std::vector<TokenId>& prompt, c
     return ok && sampled && over == 0 && kept;
 }
 
+bool same(const char* label, const std::vector<TokenId>& reference, const std::vector<TokenId>& ids);
+
+// A lone lane's lazily grown KV (issue #765): a request that leaves its output uncapped takes its
+// prompt and one 4,096-token unit at admission, not the whole --max-context, and grows a unit at a
+// time as it decodes. A 4,000-token prompt on a 1,024-token base is admitted with 8,192 positions,
+// so 4,400 greedy tokens (MTP on) cross a growth part-way through decode. The uncapped request
+// (output limit = the whole context, cancelled after 4,400 tokens) must match the capped one token
+// for token, and a short request after both repeats its ids (the pool shrank back consistently).
+// The Program logs each growth ("KV pool grew to ...").
+bool lazy_kv_growth(const std::string& artifact, const std::vector<TokenId>& prompt,
+                    const std::vector<TokenId>& long_part, std::uint32_t mtp) {
+    constexpr std::uint32_t kContext = 65'536, kTokens = 4'400;
+    std::vector<TokenId> long_prompt;
+    while (long_prompt.size() < 4'000) { long_prompt.insert(long_prompt.end(), long_part.begin(), long_part.end()); }
+    long_prompt.resize(4'000);
+    EngineOptions options                = base_options(artifact, kContext);
+    options.flash_next.save_expert_state = false;
+    options.flash_next.kv_base_tokens    = 1024;
+    if (mtp > 0) {
+        options.speculative.backend      = SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens = mtp;
+    }
+    Engine engine(options);
+    const Run small = generate(engine, prompt, 8);
+    print_run("lazy kv, short prompt", small, prompt.size());
+    const Run capped = generate(engine, long_prompt, kTokens);
+    print_run("lazy kv, capped (grows past 8,192 positions)", capped, long_prompt.size());
+    // Uncapped: the output limit is the rest of the context; cancelled once kTokens are committed.
+    RequestOptions request;
+    request.execution.requested_output_tokens = kContext;
+    request.execution.allow_prefix_reuse      = false;
+    request.execution.sampling.temperature    = 0.0F;
+    request.stop.include_model_defaults       = false;
+    request.output.raw                        = true;
+    CancelSink sink(kTokens);
+    auto handle = engine.submit(engine.prepare_tokens(long_prompt, false), request, OutputConsumerMode::Streaming,
+                                GenerationObservationOptions{.live_timings = true});
+    auto result = handle.wait(&sink, CancellationView([&sink] { return sink.cancelled(); }));
+    std::printf("lazy kv, uncapped: %zu tokens before the cancel\n", result.generated_token_ids.size());
+    bool ok = capped.ids.size() == kTokens && result.generated_token_ids.size() >= kTokens;
+    if (!ok) { std::printf("FAIL: lazy kv: %zu capped / %zu uncapped tokens\n", capped.ids.size(), result.generated_token_ids.size()); }
+    result.generated_token_ids.resize(std::min<std::size_t>(result.generated_token_ids.size(), kTokens));
+    ok = same("lazy kv, uncapped against capped", capped.ids, result.generated_token_ids) && ok;
+    const Run again = generate(engine, prompt, 8);
+    ok = same("lazy kv, short prompt after the growths", small.ids, again.ids) && ok;
+    return ok;
+}
+
 bool same(const char* label, const std::vector<TokenId>& reference, const std::vector<TokenId>& ids) {
     if (ids == reference) {
         std::printf("%s: %zu ids identical\n", label, ids.size());
@@ -944,8 +1014,16 @@ int ngram_exact(const std::string& artifact, const std::vector<std::string>& arg
             ok = condition && ok;
         };
         check(s.ngram_rounds > 0 && s.ngram_accepted_tokens > 0, "no copy was accepted");
-        check(s.ngram_drafted_tokens <= 7 * s.ngram_rounds, "a copy round verified more than 7 copied tokens");
-        check(s.ngram_draft_tokens == 7, "the published copy window is not 7");
+        // The window is the build's cap: 7 (an 8-column pass), or 15 on sm_70 (program.cpp kMaxCopyDrafts);
+        // NINFER_MAX_COPY_DRAFTS overrides it.
+        std::uint32_t window_low = 7, window_high = 15;
+        if (const char* cap = std::getenv("NINFER_MAX_COPY_DRAFTS"); cap != nullptr && cap[0] != '\0') {
+            window_low = window_high = static_cast<std::uint32_t>(std::atoi(cap));
+        }
+        check(s.ngram_draft_tokens == window_low || s.ngram_draft_tokens == window_high,
+              "the published copy window is not the build's cap (7, or 15 on sm_70)");
+        check(s.ngram_drafted_tokens <= static_cast<std::uint64_t>(s.ngram_draft_tokens) * s.ngram_rounds,
+              "a copy round verified more copied tokens than the published window");
         const std::uint64_t per_position =
             std::accumulate(s.accepted_per_position.begin(), s.accepted_per_position.end(), std::uint64_t{0});
         check(per_position == s.accepted_tokens - s.ngram_accepted_tokens,
@@ -1953,6 +2031,190 @@ int endpoint_room_check(const std::string& artifact, const std::vector<std::stri
     return ok ? 0 : 1;
 }
 
+// Token log-probabilities (--logprobs [--dflash2 DIR]): greedy requests with logprobs / top_logprobs on every decode
+// route the Program has, each checked as the Qwen3.5 logprobs test checks its own:
+//   alignment   one entry per generated token, in step with generated_token_ids, each entry's token the generated one
+//   greedy      a greedy token is the model's most likely, so every entry's token is its first alternative with the
+//               same logprob. This is what ties a verification column to its licensed token: a misplaced column
+//               would show another position's distribution
+//   shape       alternatives best first, finite, probabilities summing to at most one
+//   unchanged   asking for logprobs does not change the generated tokens
+//   speculative MTP rounds accepted drafts and rejected some (a truncated round commits only a prefix of its
+//               columns); the copy route ran n-gram copy rounds (another verify width); the rows route ran rounds
+//               batched over two lanes (each row's columns at its own offset); DFlash2 ran rounds
+//   lanes       a request that asks and one that does not, side by side, each equal their solo runs
+// The routes: plain rounds (one lane, then two: the rows round and a batched prefill), MTP 3, MTP 2 with
+// --ngram-draft-tokens 15, MTP 3 over two lanes with --mtp-joint-acceptance --mtp-rows-verify, and DFlash2 beside
+// MTP when --dflash2 DIR names its drafter.
+int logprobs_check(const std::string& artifact, const std::vector<std::string>& args) {
+    std::string dflash2;
+    std::uint32_t max_context = 8192, tokens = 96;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == "--dflash2" && i + 1 < args.size()) {
+            dflash2 = args[++i];
+        } else if (args[i] == "--max-context" && i + 1 < args.size()) {
+            max_context = static_cast<std::uint32_t>(std::stoul(args[++i]));
+        } else if (args[i] == "--generate" && i + 1 < args.size()) {
+            tokens = static_cast<std::uint32_t>(std::stoul(args[++i]));
+        } else {
+            throw std::invalid_argument("unknown option " + args[i] + " in --logprobs mode");
+        }
+    }
+    const auto prompt = [](std::string body) {
+        PromptInput input;
+        input.options.enable_thinking = false;
+        ChatMessage m;
+        m.role = ChatRole::User;
+        m.parts.push_back(MessagePart{.kind = MessagePartKind::Text, .text = std::move(body), .media = {}});
+        input.messages.push_back(std::move(m));
+        return input;
+    };
+    const std::vector<PromptInput> prompts = {
+        prompt("Write a short numbered list of five fruits, one per line."),
+        prompt("Count from 1 to 20 separated by commas."),
+        prompt("Here is src/pump/pressure.cpp:\n\n" + ngram_source_file() +
+               "\nReturn the file exactly as it is: no commentary, no code fences and no line numbers.")};
+    constexpr std::uint32_t kTop = 5;
+    const auto request = [&](std::optional<std::uint32_t> top) {
+        RequestOptions options;
+        options.execution.requested_output_tokens = tokens;
+        options.execution.sampling.temperature    = 0.0F;
+        options.execution.allow_prefix_reuse      = false;
+        options.execution.logprobs_top_k          = top;
+        return options;
+    };
+    bool ok = true;
+    const auto check = [&](bool condition, const std::string& what) {
+        if (!condition) { std::printf("FAIL: %s\n", what.c_str()); }
+        ok = condition && ok;
+        return condition;
+    };
+    const auto entries = [&](const GenerationResult& result, const std::string& label) {
+        const auto& ids = result.generated_token_ids;
+        if (!check(!ids.empty(), label + ": nothing was generated") ||
+            !check(result.token_logprobs.size() == ids.size(),
+                   label + ": " + std::to_string(result.token_logprobs.size()) + " logprob entries for " +
+                       std::to_string(ids.size()) + " tokens")) {
+            return;
+        }
+        for (std::size_t index = 0; index < ids.size(); ++index) {
+            const TokenLogprob& entry = result.token_logprobs[index];
+            const std::string where   = label + ": token " + std::to_string(index);
+            if (!check(entry.sampled.token == ids[index], where + " is not the entry's token") ||
+                !check(entry.top.size() == kTop, where + " has the wrong number of alternatives") ||
+                !check(std::isfinite(entry.sampled.logprob) && entry.sampled.logprob <= 1.0e-4F,
+                       where + " has a logprob outside (-inf, 0]")) {
+                return;
+            }
+            double mass = 0.0;
+            for (std::size_t rank = 0; rank < entry.top.size(); ++rank) {
+                if (!check(std::isfinite(entry.top[rank].logprob), where + " has a non-finite alternative") ||
+                    !check(rank == 0 || entry.top[rank - 1].logprob >= entry.top[rank].logprob,
+                           where + " has alternatives out of order")) {
+                    return;
+                }
+                mass += std::exp(static_cast<double>(entry.top[rank].logprob));
+            }
+            if (!check(mass <= 1.0 + 1.0e-3, where + " has alternatives whose probabilities exceed one") ||
+                !check(entry.top[0].token == entry.sampled.token && entry.top[0].logprob == entry.sampled.logprob,
+                       where + " is not the model's most likely token under greedy sampling")) {
+                return;
+            }
+        }
+    };
+    enum class Route { Plain, Mtp, NgramCopy, MtpRows, DFlash2 };
+    struct Case {
+        const char* name;
+        Route route;
+        std::uint32_t lanes;
+    };
+    std::vector<Case> cases = {{"plain", Route::Plain, 2}, {"mtp", Route::Mtp, 1}, {"mtp+ngram", Route::NgramCopy, 1},
+                               {"mtp rows", Route::MtpRows, 2}};
+    if (!dflash2.empty()) { cases.push_back({"dflash2", Route::DFlash2, 1}); }
+    for (const Case& c : cases) {
+        EngineOptions options                = base_options(artifact, max_context);
+        options.flash_next.save_expert_state = false;
+        options.max_concurrency              = c.lanes;
+        if (c.route != Route::Plain) {
+            options.speculative.backend      = SpeculativeBackend::Mtp;
+            options.speculative.draft_tokens = c.route == Route::NgramCopy ? 2 : 3;
+        }
+        if (c.route == Route::NgramCopy) { options.speculative.ngram_draft_tokens = 15; }
+        if (c.route == Route::MtpRows) {
+            options.flash_next.mtp_joint_acceptance = true;
+            options.flash_next.mtp_rows_verify      = true;
+        }
+        if (c.route == Route::DFlash2) {
+            options.speculative.backend      = SpeculativeBackend::DFlash2;
+            options.speculative.draft_model  = dflash2;
+            options.speculative.draft_tokens = 7;
+        }
+        const double ram_before = available_ram_gib();
+        {
+            Engine engine(options);
+            std::vector<std::vector<TokenId>> plain_ids;
+            SpeculativeStats total;
+            for (std::size_t index = 0; index < prompts.size(); ++index) {
+                const std::string where = std::string(c.name) + " prompt " + std::to_string(index);
+                const auto plain        = engine.generate(engine.prepare(prompts[index]), request(std::nullopt));
+                check(plain.token_logprobs.empty(), where + ": logprobs appeared without being asked");
+                const auto asked = engine.generate(engine.prepare(prompts[index]), request(kTop));
+                check(asked.generated_token_ids == plain.generated_token_ids,
+                      where + ": asking for logprobs changed the output");
+                entries(asked, where);
+                plain_ids.push_back(plain.generated_token_ids);
+                total.rounds += asked.speculative.rounds;
+                total.drafted_tokens += asked.speculative.drafted_tokens;
+                total.accepted_tokens += asked.speculative.accepted_tokens;
+                total.ngram_rounds += asked.speculative.ngram_rounds;
+                std::printf("%s: %zu tokens, rounds %llu, accepted %llu of %llu, copy rounds %llu\n", where.c_str(),
+                            asked.generated_token_ids.size(), static_cast<unsigned long long>(asked.speculative.rounds),
+                            static_cast<unsigned long long>(asked.speculative.accepted_tokens),
+                            static_cast<unsigned long long>(asked.speculative.drafted_tokens),
+                            static_cast<unsigned long long>(asked.speculative.ngram_rounds));
+            }
+            if (c.route != Route::Plain) {
+                check(total.rounds > 0 && total.accepted_tokens > 0,
+                      std::string(c.name) + ": no speculative round accepted a draft");
+                check(total.drafted_tokens > total.accepted_tokens,
+                      std::string(c.name) + ": every draft was accepted, so no round was truncated");
+            }
+            if (c.route == Route::NgramCopy) {
+                check(total.ngram_rounds > 0, std::string(c.name) + ": no copy round ran");
+            }
+            if (c.lanes > 1) {
+                // A request that asks and one that does not, at once (the rows round, or the batched verification).
+                GenerationResult asking, quiet;
+                std::exception_ptr failure;
+                std::thread other([&] {
+                    try {
+                        quiet = engine.generate(engine.prepare(prompts[1]), request(std::nullopt));
+                    } catch (...) { failure = std::current_exception(); }
+                });
+                try {
+                    asking = engine.generate(engine.prepare(prompts[0]), request(kTop));
+                } catch (...) {
+                    other.join();
+                    throw;
+                }
+                other.join();
+                if (failure) { std::rethrow_exception(failure); }
+                const std::string label = std::string(c.name) + " lanes";
+                check(asking.generated_token_ids == plain_ids[0], label + ": the asking request changed beside another");
+                check(quiet.generated_token_ids == plain_ids[1], label + ": the quiet request changed beside another");
+                check(quiet.token_logprobs.empty(), label + ": the quiet request got logprobs");
+                entries(asking, label);
+                if (c.route == Route::MtpRows) {
+                    check(asking.speculative.rows_rounds > 0, label + ": no round was batched over the two lanes");
+                }
+            }
+        }
+        wait_for_ram(ram_before);
+    }
+    std::printf("%s\n", ok ? "logprobs: ok" : "logprobs: FAILED");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1973,6 +2235,9 @@ int main(int argc, char** argv) {
         }
         if (!args.empty() && args.front() == "--mtp-exact") {
             return mtp_exact(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
+        }
+        if (!args.empty() && args.front() == "--logprobs") {
+            return logprobs_check(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
         }
         if (!args.empty() && args.front() == "--ngram-exact") {
             return ngram_exact(artifact, std::vector<std::string>(args.begin() + 1, args.end()));
@@ -2015,7 +2280,8 @@ int main(int argc, char** argv) {
         }
         std::string tokens_arg = "@" + std::string(NINFER_SOURCE_DIR) + "/tests/fixtures/qwen4_exp/ppl_tokens-chat.ids";
         std::uint32_t generate_tokens = 48, max_context = 8192, prompt_tokens = 300;
-        bool kv_cycle_only = false, cache_mode = false, resident_mode = false;
+        std::uint32_t lazy_mtp = 0;
+        bool kv_cycle_only = false, lazy_kv_only = false, cache_mode = false, resident_mode = false;
         std::vector<std::string> cache_args;
         if (!args.empty() && (args.front() == "--cache" || args.front() == "--resident")) {
             cache_mode    = args.front() == "--cache";
@@ -2026,6 +2292,10 @@ int main(int argc, char** argv) {
         for (std::size_t i = 0; i < args.size(); ++i) {
             if (args[i] == "--kv-cycle") {
                 kv_cycle_only = true;
+            } else if (args[i] == "--lazy-kv") {
+                lazy_kv_only = true;
+            } else if (args[i] == "--mtp" && i + 1 < args.size()) {
+                lazy_mtp = static_cast<std::uint32_t>(std::stoul(args[++i]));
             } else if (args[i] == "--generate" && i + 1 < args.size()) {
                 generate_tokens = static_cast<std::uint32_t>(std::stoul(args[++i]));
             } else if (args[i] == "--max-context" && i + 1 < args.size()) {
@@ -2060,6 +2330,11 @@ int main(int argc, char** argv) {
             }
             return cache_check(artifact, cache_args, long_prompt, fixture("ppl_tokens-doc", 600),
                                fixture("ppl_tokens-code", 200));
+        }
+        if (lazy_kv_only) {
+            const bool grown = lazy_kv_growth(artifact, prompt, long_prompt, lazy_mtp);
+            std::printf(grown ? "qwen4_exp lazy kv passed\n" : "FAIL: qwen4_exp lazy kv\n");
+            return grown ? 0 : 1;
         }
         if (kv_cycle_only) {
             const bool cycled = kv_cycle(artifact, prompt, long_prompt);

@@ -2001,7 +2001,18 @@ public:
         auto base             = request(kPromptTokens, true);
         const auto original   = checkpoint(base);
         const std::array originals{original};
+        const auto sized       = program_.checkpoint_image_bytes(originals, std::nullopt, kBinding);
         const auto from_device = program_.export_checkpoints(originals, std::nullopt, kBinding);
+        require(sized == from_device.bytes.size(), "checkpoint_image_bytes is not the exported image's size");
+        // The store's writer counts capacity: a buffer grown past the size it was asked about is
+        // refused after the whole copy, and copied again (the v0.26.0 stall).
+        require(from_device.bytes.capacity() == sized, "an exported image takes more memory than it was sized at");
+        {
+            std::vector<std::uint8_t> smaller(static_cast<std::size_t>(sized) * 3 / 4, 0xa5);
+            const auto grown = program_.export_checkpoints(originals, std::nullopt, kBinding, std::move(smaller));
+            require(grown.bytes == from_device.bytes && grown.bytes.capacity() == sized,
+                    "an export that outgrew a reused buffer takes more memory than it was sized at");
+        }
         const auto frontier    = program_.checkpoint_metadata(original).frontier;
         require(from_device.tokens == frontier && from_device.keys.size() == 1 &&
                     from_device.keys.front() == program_.checkpoint_key(original, frontier) &&
@@ -2040,6 +2051,8 @@ public:
         session.size = 7;
         std::copy_n("restore", 7, session.bytes.begin());
         const auto keyed = program_.export_checkpoints(originals, session, kBinding);
+        require(program_.checkpoint_image_bytes(originals, session, kBinding) == keyed.bytes.size(),
+                "checkpoint_image_bytes of a keyed image is not its size");
         require(program_.release_checkpoint(original), "image fixture could not release source");
         expect_empty("released image source leaked typed resources");
 

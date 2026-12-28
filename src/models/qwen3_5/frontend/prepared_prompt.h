@@ -20,8 +20,9 @@ struct ToolCallOutputContract;
 
 inline constexpr std::size_t kPreparedVisionPatchFeatures = 3ULL * 2ULL * 16ULL * 16ULL;
 inline constexpr std::uint64_t kRawPatchesPerVisionToken  = 4;
-// Host bytes of one Vision token's prepared BF16 patches (12 KiB): what a prompt's decoded media
-// holds in RAM until the Program has encoded it.
+// Host bytes of one Vision token's prepared BF16 patches (12 KiB) at Qwen's 16-pixel patches: what
+// a prompt's decoded media holds in RAM until the Program has encoded it.
+// frontend::MediaProfile::patch_bytes_per_token() is the figure for a model's own patch size.
 inline constexpr std::uint64_t kPreparedPatchBytesPerVisionToken =
     kRawPatchesPerVisionToken * kPreparedVisionPatchFeatures * sizeof(std::uint16_t);
 // A prompt's media has no aggregate cap of its own: images and videos take whatever the context
@@ -202,7 +203,8 @@ struct PreparedPromptData {
     // It changes every target activation, so it is part of the request's context-cache identity.
     std::int32_t lora = -1;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output;
-    bool starts_in_reasoning = false;
+    bool starts_in_reasoning      = false;
+    bool thinking_off_unsupported = false;
     std::string continuation_content;
     PrepareStats prepare;
 

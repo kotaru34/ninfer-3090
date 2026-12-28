@@ -66,12 +66,22 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
  *
  * - Q8_G32_FP16 RowSplit `[9216,2048]`, with row counts `[4096,512,4096,512]`. `x` is
  *   BF16 `[2048,T]`, q/gate are BF16 `[4096,T]`, and k/v are BF16 `[512,T]`.
+ * - Q8_G32_FP16 RowSplit `[8704,2048]`, with row counts `[4096,256,4096,256]` (MiniCPM5). `x` is
+ *   BF16 `[2048,T]`, q/gate are BF16 `[4096,T]`, and k/v are BF16 `[256,T]`. On sm_70, T <= 8
+ *   writes all outputs directly. Larger widths and other devices require a caller-owned plane
+ *   for the whole projection and copy each segment to its destination. The query
+ *   attn_input_proj_workspace_capacity_bytes() reports the plane plus the Linear's scratch.
  * - BF16 Contiguous `[14336,5120]`, with row counts `[6144,1024,6144,1024]`. `x` is
  *   BF16 `[5120,T]`, q/gate are BF16 `[6144,T]`, and k/v are BF16 `[1024,T]`.
  * - NVFP4 BlockScaleK16M128x4 `[14336,5120]`, with the same logical row and tensor shapes as
  *   BF16.
  * - FP8_E4M3FN_ROW_BF16 RowScale `[14336,5120]`, with the same logical row and tensor shapes as
  *   BF16.
+ * - A GGML block parent of `detail::kGgmlAttentionInputShapes` (ggml_q4_k `[8704,6656]`, row
+ *   counts `[4096,256,4096,256]`, Muse Glimmer 1.5). The exception to "no packed parent output":
+ *   it runs as one Linear of the whole parent (Q8_1 activations, so the policy must admit A8) into
+ *   a caller-workspace plane, then one split kernel; the workspace is required and
+ *   attn_input_proj_workspace_capacity_bytes() reports the plane plus the Linear's scratch.
  *
  * `T` is the positive token extent of the Op contract. All three policies permit the BF16
  * and Q8_G32_FP16 A16 implementations. NVFP4 uses A16 under A16Only/AllowA8; AllowA4 permits the
@@ -107,7 +117,8 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight,
 /**
  * Three-output Q8 specialization. The Q8_G32_FP16 RowSplit parent stores rows in order
  * [query 4096, key 1024, value 1024]. Registered parent forms are [6144,2048] with BF16
- * x [2048,T] for the Qwen3.6 companion and [6144,5120] with BF16 x [5120,T] for DFlash2.
+ * x [2048,T] for the Qwen3.6 companion, and [6144,5120] with BF16 x [5120,T] (Qwen3.8-27B) or
+ * [6144,6656] with BF16 x [6656,T] (Muse Glimmer 1.5) for DFlash2.
  * q is contiguous BF16 [4096,T], and k/v are contiguous BF16 [1024,T]. Every route writes the
  * three independent final allocations directly; no parent output or transient workspace is
  * materialized. T may be any positive value. Q and K remain raw projection outputs: this Op does

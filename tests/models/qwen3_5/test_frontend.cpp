@@ -30,6 +30,7 @@
 #include <iterator>
 #include <locale>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -1953,6 +1954,46 @@ int test_image_resize_rejection_policy() {
     return failures;
 }
 
+// oversized_image=error reads the image's extent from the digest-keyed memo the budget plan uses
+// (issue #759), so a long chat's images are not probed again on every turn. Observed by seeding
+// the memo with an extent the image does not have: only a memo hit can refuse this small image.
+int test_image_resize_rejection_uses_extent_memo() {
+    const std::vector<std::uint8_t> bytes = block_ppm(64, 64, 90);
+    fi::ChatMessage message;
+    message.role = ninfer::ChatRole::User;
+    message.parts.push_back(fi::ChatPart::image(
+        fi::MediaData{.bytes               = bytes,
+                      .media_type          = "image/x-portable-pixmap",
+                      .source_name         = "memo.ppm",
+                      .image_resize_policy = ninfer::ImageResizePolicy::RejectOversized}));
+    auto make_cache = [] {
+        return std::make_shared<fi::MediaPreprocessCache>(ninfer::kDefaultMediaCacheBytes,
+                                                          ninfer::kDefaultMediaLiveBytes);
+    };
+
+    auto fresh = make_cache();
+    fi::Processor plain(fixture_tokenizer(), thinking_toggle_template(), fi::ProcessorOptions{},
+                        fresh);
+    int failures = check(plain.count_tokens(std::vector<fi::ChatMessage>{message}) != 0,
+                         "oversized_image=error rejected a small image");
+    const auto remembered = fresh->image_extent(fi::sha256(bytes));
+    failures += check(remembered && *remembered == std::pair<int, int>{64, 64},
+                      "oversized_image=error did not leave the image's extent in the memo");
+
+    auto seeded = make_cache();
+    seeded->remember_image_extent(fi::sha256(bytes), 4096, 4096);
+    fi::Processor memo(fixture_tokenizer(), thinking_toggle_template(), fi::ProcessorOptions{},
+                       seeded);
+    bool refused = false;
+    try {
+        (void)memo.count_tokens(std::vector<fi::ChatMessage>{message});
+    } catch (const fi::ProcessorError& error) {
+        refused = error.kind() == fi::ProcessorErrorKind::InvalidMedia;
+    }
+    failures += check(refused, "oversized_image=error probed the image instead of the extent memo");
+    return failures;
+}
+
 int test_explicit_leading_instruction_cache_boundary() {
     const Frontend frontend           = make_frontend(resources(), false);
     constexpr std::string_view stable = "stable cache section.";
@@ -2226,6 +2267,58 @@ int test_input_recovery_requires_proven_closing() {
     return failures;
 }
 
+// The history before a final user message is a structural shared prefix: two requests that ask
+// different questions after the same document (or regenerate the last message) share it, so the
+// first one's checkpoint there serves the next. A request with no earlier message has none, and
+// the boundary never changes the rendered tokens.
+int test_history_boundary_before_final_user_message() {
+    const auto frontend = make_frontend(resources(thinking_toggle_template_source()), false);
+    using Evidence      = ninfer::SharedCandidateEvidence;
+    int failures        = 0;
+    const auto prepare  = [&](std::vector<std::pair<ninfer::ChatRole, std::string>> turns, bool automatic) {
+        ninfer::PromptInput input;
+        for (auto& [role, text] : turns) {
+            ninfer::ChatMessage message;
+            message.role = role;
+            message.parts.push_back({.text = std::move(text)});
+            input.messages.push_back(std::move(message));
+        }
+        input.context_cache.allow_engine_automatic_shared_prefixes = automatic;
+        return frontend.prepare(std::move(input));
+    };
+    const auto structural = [](const auto& data) -> std::optional<std::uint32_t> {
+        for (const auto& opportunity : data.context_cache.opportunities) {
+            if (opportunity.evidence == Evidence::EngineStructural) { return opportunity.frontier; }
+        }
+        return std::nullopt;
+    };
+    using ninfer::ChatRole;
+    const auto first  = prepare({{ChatRole::User, "a long document"}, {ChatRole::Assistant, "OK"},
+                                 {ChatRole::User, "the first question"}}, true);
+    const auto second = prepare({{ChatRole::User, "a long document"}, {ChatRole::Assistant, "OK"},
+                                 {ChatRole::User, "a different question entirely"}}, true);
+    const auto& a = FrontendFactory::inspect(first);
+    const auto& b = FrontendFactory::inspect(second);
+    const auto fa = structural(a), fb = structural(b);
+    failures += check(fa && fb && *fa == *fb && *fa < a.token_ids.size() && *fb < b.token_ids.size() &&
+                          std::equal(a.token_ids.begin(), a.token_ids.begin() + *fa, b.token_ids.begin()),
+                      "two questions after one history do not share a structural boundary");
+    if (fa) {
+        const std::string prefix = fixture_tokenizer().decode(std::span(a.token_ids).first(*fa));
+        failures += check(prefix.ends_with("OK<|im_end|>\n") || prefix.ends_with("OK<|im_end|>"),
+                          "the history boundary is not at the end of the history");
+    }
+    const auto single = prepare({{ChatRole::User, "a long document"}}, true);
+    failures += check(!structural(FrontendFactory::inspect(single)),
+                      "a lone user message produced a history boundary");
+    const auto off = prepare({{ChatRole::User, "a long document"}, {ChatRole::Assistant, "OK"},
+                              {ChatRole::User, "the first question"}}, false);
+    failures += check(!structural(FrontendFactory::inspect(off)) &&
+                          FrontendFactory::inspect(off).token_ids == a.token_ids,
+                      "the history boundary appeared without engine boundaries, or changed the tokens");
+    return failures;
+}
+
 int test_automatic_message_boundary_fallback() {
     // The generation-dependent suffix prevents proving a complete-message prefix. The source
     // content still identifies an exact last-part boundary in the actual serialized prompt.
@@ -2334,6 +2427,128 @@ ninfer::PromptInput block_images_input(std::size_t count, std::size_t first = 0,
     ninfer::PromptInput input;
     input.messages.push_back(std::move(message));
     return input;
+}
+
+// Muse Glimmer 1.5's image input: the shared media pipeline with MediaProfile::muse_glimmer().
+FrontendResources glimmer_resources() {
+    FrontendResources result = resources(
+        read_template_fixture(NINFER_SOURCE_DIR "/tests/fixtures/glimmer/chat_template.jinja"));
+    auto tokenizer = nlohmann::json::parse(result.tokenizer_json);
+    auto config    = nlohmann::json::parse(result.tokenizer_config_json);
+    int id         = 249000;
+    for (const char* text :
+         {"<|begin_of_text|>", "<|end_of_text|>", "<|eom|>", "<|eot|>", "<|start|>", "<|message|>",
+          "<|image_start|>", "<|image_end|>", "<|patch|>", "<|video|>"}) {
+        const nlohmann::json token = added(id, text, true);
+        tokenizer["added_tokens"].push_back(token);
+        config["added_tokens_decoder"][std::to_string(id)] = decoder_added(text, true);
+        ++id;
+    }
+    config["bos_token"]              = "<|begin_of_text|>";
+    result.tokenizer_json            = tokenizer.dump();
+    result.tokenizer_config_json     = config.dump();
+    const std::string geometry       = R"("patch_size":14,"temporal_patch_size":2,"merge_size":2,)"
+                                       R"("resample":1,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5])";
+    result.preprocessor_config_json  = "{" + geometry + R"(,"max_image_tokens":4096})";
+    result.video_preprocessor_config_json = "{" + geometry + "}";
+    return result;
+}
+
+Frontend glimmer_frontend(std::uint32_t max_merged = 0) {
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.architecture             = ninfer::models::Architecture::Glimmer;
+    options.max_context              = 65536;
+    options.vision_max_merged_tokens = max_merged;
+    return make_frontend(glimmer_resources(), options);
+}
+
+// The 300 x 200 picture of the Lanczos golden, tests/fixtures/glimmer/lanczos_300x200_to_112x84.rgb:
+// Image.fromarray(picture).resize((112, 84), Image.Resampling.LANCZOS) in Pillow.
+std::vector<std::uint8_t> glimmer_picture() {
+    const std::string header = "P6\n300 200\n255\n";
+    std::vector<std::uint8_t> ppm(header.begin(), header.end());
+    for (int y = 0; y < 200; ++y) {
+        for (int x = 0; x < 300; ++x) {
+            ppm.push_back(static_cast<std::uint8_t>((x * 2 + y) % 256));
+            ppm.push_back(static_cast<std::uint8_t>((x * y / 64) % 256));
+            ppm.push_back(static_cast<std::uint8_t>((x / 20 + y / 20) % 2 * 255));
+        }
+    }
+    return ppm;
+}
+
+int test_glimmer_image_prompt() {
+    int failures         = 0;
+    constexpr int kPatch = 249008;
+    // At twelve tokens the picture becomes 3 x 4 tokens, the grid nearest its 2:3 shape.
+    const Frontend frontend = glimmer_frontend(12);
+    // A literal placeholder in the text must stay text.
+    const auto prepared = frontend.prepare(
+        image_text_input(glimmer_picture(), "What is <|patch|> this?", "picture.ppm"));
+    const auto& data = FrontendFactory::inspect(prepared);
+    failures += check(data.vision_items.size() == 1 && data.vision_items[0].grid.temporal == 1 &&
+                          data.vision_items[0].grid.height == 6 && data.vision_items[0].grid.width == 8,
+                      "Glimmer did not pick the nearest-aspect grid");
+    if (failures != 0) { return failures; }
+    const auto span = data.vision_items[0].token_spans.at(0);
+    failures += check(span.count == 12 && data.token_ids[span.begin - 1] == 249006 &&
+                          data.token_ids[span.begin + span.count] == 249007 &&
+                          std::all_of(data.token_ids.begin() + static_cast<std::ptrdiff_t>(span.begin),
+                                      data.token_ids.begin() +
+                                          static_cast<std::ptrdiff_t>(span.begin + span.count),
+                                      [](int id) { return id == kPatch; }) &&
+                          std::count(data.token_ids.begin(), data.token_ids.end(), kPatch) == 12,
+                      "Glimmer image tokens are not one wrapped run of patches");
+    const std::size_t length = data.token_ids.size();
+    bool sequential          = data.rope_delta == 0 && data.positions.size() == 3 * length;
+    for (std::size_t i = 0; sequential && i < data.positions.size(); ++i) {
+        sequential = data.positions[i] == static_cast<std::int32_t>(i % length);
+    }
+    failures += check(sequential, "Glimmer positions are not the token positions");
+
+    // Patches: 2 x 2 blocks in raster order, (channel, frame, row, column) of the Lanczos resize.
+    const std::string golden =
+        read_file(NINFER_SOURCE_DIR "/tests/fixtures/glimmer/lanczos_300x200_to_112x84.rgb");
+    const auto patches = data.media_payloads.at(0)->span();
+    failures += check(golden.size() == 84 * 112 * 3 && patches.size() == 48 * 1176,
+                      "Glimmer patches have the wrong extent");
+    if (failures != 0) { return failures; }
+    int worst = 0;
+    for (std::size_t p = 0; p < 48; ++p) {
+        const std::size_t block = p / 4;
+        const std::size_t row   = block / 4 * 2 + p % 4 / 2;
+        const std::size_t col   = block % 4 * 2 + p % 2;
+        for (std::size_t i = 0; i < 1176; ++i) {
+            const std::size_t y = row * 14 + i % 196 / 14;
+            const std::size_t x = col * 14 + i % 14;
+            const int expected  = static_cast<std::uint8_t>(golden[(y * 112 + x) * 3 + i / 392]);
+            const int got = static_cast<int>(std::lround((bf16_value(patches[p * 1176 + i]) + 1.0F) * 127.5F));
+            worst = std::max(worst, std::abs(got - expected));
+        }
+    }
+    failures += check(worst <= 1, "Glimmer's Lanczos resize differs from Pillow's by more than one level");
+
+    // The checkpoint's own limit: a small picture keeps its size, a large one stops at 4096 tokens.
+    const Frontend full    = glimmer_frontend();
+    const auto tokens_of = [&](int width, int height) {
+        const auto prompt = full.prepare(image_text_input(block_ppm(width, height, 90), "x", "b.ppm"));
+        return FrontendFactory::inspect(prompt).prepare.vision_tokens;
+    };
+    failures += check(tokens_of(280, 140) == 50, "a small Glimmer image was resized");
+    failures += check(tokens_of(3000, 3000) == 4096, "a large Glimmer image is not bounded");
+    failures += check(tokens_of(3000, 4) == 108, "a very wide Glimmer image has the wrong grid");
+
+    // Video is refused in words, not decoded with Qwen's sampling.
+    auto video                             = image_text_input(glimmer_picture(), "x", "clip.mp4");
+    video.messages[0].parts[0].media.kind = ninfer::MediaKind::Video;
+    bool refused                           = false;
+    try {
+        (void)full.prepare(std::move(video));
+    } catch (const std::exception& error) {
+        refused = std::string_view(error.what()).find("send images instead") != std::string_view::npos;
+    }
+    failures += check(refused, "Glimmer accepted a video");
+    return failures;
 }
 
 // A screenshot-heavy agent session: 1120x1024 is 70x64 patches, 1,120 merged tokens, about what one
@@ -4403,13 +4618,16 @@ int main() {
     failures += test_media_token_ids_come_from_tokenizer();
     failures += test_template_media_contract();
     failures += test_image_resize_rejection_policy();
+    failures += test_image_resize_rejection_uses_extent_memo();
     failures += test_explicit_leading_instruction_cache_boundary();
     failures += test_loaded_tools_stay_out_of_prompt();
     failures += test_trimmed_source_cache_boundaries();
     failures += test_source_part_recovery_boundary();
     failures += test_input_recovery_requires_proven_closing();
     failures += test_automatic_message_boundary_fallback();
+    failures += test_history_boundary_before_final_user_message();
     failures += test_media_admission_uses_aggregate_resources(frontend);
+    failures += test_glimmer_image_prompt();
     failures += test_screenshot_session_keeps_full_detail_within_context();
     failures += test_images_past_the_context_are_refused();
     failures += test_small_context_keeps_an_image_that_fits();

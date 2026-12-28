@@ -179,6 +179,15 @@ window、vision、grafts、image 格式版本）；任何不符都是 miss，不
 因为 draft context 只能靠重新 prefill 整段历史重建。n-gram copy 宽度不进 binding。格式版本或
 binding 不符的旧 image 在启动摘要中计数（`context_store_foreign`），随 TTL/LRU 淘汰。
 
+运行时 hydration（`start_hydration`）把读回定价为整份序列化 image 的读取，加上所选 checkpoint
+的上传：Program 的 `stored_checkpoint_transfers(frontier)` 在读取前按自身几何给出该 checkpoint
+导入后 `inspect_source` 会报告的 `ContextTransferRequirement`（一个 StateImage 与 frontier 以内的
+Main/backend KV 页，KV 按一个连续 Host run 计，加部分尾页的设备复制），与 admission 对 cache
+source 的传输定价相同（`ResourceManager::store_restore_ns`）。copy 次数是估计：Host 放置在
+import 时才确定，碎片化的 Host tier 会拆成更多次复制。未实现该查询的 Program 仍把整份 image
+按一次 HostToDevice 复制定价。eviction 的 `stored_loss` 保持整份 image 定价（可能是多个 image，
+且此时不知道后续请求从哪个 checkpoint 恢复）。
+
 前缀索引的 digest 用于缩小候选范围，采用前还要校验 token、位置、媒体与执行身份。独立重算得到
 的 state 与 KV 不能因为 token 相同就拼接；共享页和跨介质副本沿用其真实内容身份。
 
@@ -196,6 +205,8 @@ binding 不符的旧 image 在启动摘要中计数（`context_store_foreign`）
   指定位置解释，不改成内容边界。
 - Responses 展开存储历史并规范化本次输入后应用策略；原始存储输入不携带新增自动 marker。
 - 允许模型自动结构位置的其他输入，Frontend 可提供 leading instructions、tools 等有限机会。
+- Qwen3.5 系列：最后一条 user 消息之前的历史末端也是结构机会（同一文档的不同问题、重新生成、并行请求共享它）；
+  若某次请求从更近的检查点恢复、该边界只多省不到 512 token（普通的下一轮对话），binding 不为它做 capture。
 
 Source provenance、tokenizer 的精确 frontier 和完整媒体范围共同决定位置是否有效。字符串追加
 可能改变 BPE 尾 token，因此 source-part 位置仍须通过真实前缀匹配。协议参数见 [Serving](../serving.md)。
@@ -314,6 +325,16 @@ Native 在提交前准备请求元数据，检查并利用退休旧点可释放�
 `proven_frontier` 成对保存。Consume 按本次 source 重设这一对；Fork 子记录取得本次采用的时刻和
 位置。Fork 从父记录较浅位置启动时，父记录保留原有一对证据；source 已覆盖父记录的证明位置
 时才更新父记录。公共使用独立更新公共条目。完成、单纯保存、搬运和自己的暂停恢复不刷新证据。
+
+例外是**对话自己提示末尾的公共条目**（#769）：与该请求的输入点在同一位置发布的公共条目（OpenAI
+默认隐式候选，位于最新消息处）。客户端把上轮回复重新渲染成不同 token 时（长回复常见），下一轮
+用不上终点，便从这个条目续接。这次第一次使用按续接该对话处理：新 owner 取得复用等级、需求时刻与
+实际复用位置，与从对话自己的输入点续接相同；条目本身保持普通等级。第二次使用（另一请求或重试）
+照常标为复用。此外，未被其他请求用过的提示末尾条目，一旦其 lineage 上有更深的输入点存活，只服务于
+对那一轮的编辑，释放它按一个 token 计损（`passed_prompt_end`）。此前条目被标为复用，且按恢复损失
+它比上方的新输入点更贵（新输入点以它为 fallback，只损失中间一轮），Host 满时对话最新的提示点先走，
+之后每轮都从旧条目重算，重算量随对话增长。Host 满时先丢终点、保留同轮输入点的取舍不变：终点只有在
+客户端渲染出相同 token 时才有用，输入点总能匹配下一轮。
 
 改写已有对话时（例如编辑较早一轮），请求可能低于旧记录的所有恢复点而从更浅的 Shared 或根部
 启动新 owner。若某条非 active、未命名不同 session、也不是本次 Fork donor 的旧记录与请求的

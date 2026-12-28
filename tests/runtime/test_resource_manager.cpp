@@ -2,6 +2,7 @@
 #include "runtime/engine/context_cache/resource_manager.h"
 
 #include <algorithm>
+#include <numeric>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -134,6 +135,7 @@ struct Program {
     // Calls into the operations whose cost grows with the number of checkpoints. The real Program
     // pays O(checkpoints) for each, so a drop in these counts is a drop in Engine-thread time.
     mutable std::uint64_t host_bytes_released_calls = 0;
+    mutable std::uint64_t checkpoint_key_calls      = 0;
     mutable std::uint64_t host_release_plans        = 0; // plan_releases calls for a Host shortage
     mutable std::uint64_t recovery_loss_calls       = 0;
     // Survivors handed to those calls: the real Program sorts and scans each list.
@@ -285,6 +287,7 @@ struct Program {
     }
 
     [[nodiscard]] Key checkpoint_key(Handle handle, std::uint32_t frontier) const {
+        ++checkpoint_key_calls;
         const auto& content = contents.at(handle.index);
         require(content.alive && frontier <= content.tokens.size(), "invalid prefix identity read");
         return {content.tokens.begin(), content.tokens.begin() + frontier};
@@ -957,6 +960,144 @@ void test_rewind_evaluation_preserves_sources_until_binding() {
                 f.program.valid_checkpoint(leased) && f.program.valid_checkpoint(shared) &&
                 early.source.private_points == std::vector<Handle>{anchor},
             "anchor rewind retained a deeper input replay or released its leased history");
+}
+
+// A dialogue's first turn, as the OpenAI default policy publishes it (#769): its input point and
+// the implicit public entry at the end of its prompt (one shared state), and its endpoint. The
+// next turn's client renders the reply to different tokens, so it resumes from the public entry,
+// as a new owner, and publishes its own input point and endpoint.
+struct SecondTurn {
+    Fixture f;
+    Handle system, input, shared, endpoint, next_input, next_endpoint;
+    Fixture::Token first = 0, second = 0;
+
+    explicit SecondTurn(std::optional<std::uint64_t> first_session  = {},
+                        std::optional<std::uint64_t> second_session = {},
+                        std::size_t capacity                        = 80,
+                        bool publisher_gone                         = false,
+                        std::optional<std::uint64_t> first_user     = {})
+        : f(capacity) {
+        system = f.program.add({1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {f.program.host_block(16)});
+        f.publish(system);
+        Key turn(25);
+        std::iota(turn.begin(), turn.end(), 1);
+        const Base one{.tokens = turn, .advice = {.session_key = first_session}};
+        first = f.begin(one, system);
+        const Key prompt(turn.begin(), turn.begin() + 20);
+        const auto prompt_state = f.program.host_block(16);
+        input                   = f.program.add(prompt, {prompt_state}, Role::InputReplay);
+        shared                  = f.program.add(prompt, {prompt_state});
+        f.cache.publish(f.program, first, input);
+        f.cache.publish(f.program, first, shared);
+        endpoint = f.program.add(turn, {f.program.host_block(16)}, Role::Continuation);
+        f.cache.publish(f.program, first, endpoint);
+        if (publisher_gone) {
+            f.cache.abandon(f.program, first); // as if pruned before anyone used the entry
+        } else {
+            f.cache.finish(f.program, first, one, f.next_order);
+        }
+
+        if (first_user) {
+            // Another request uses the entry before the publishing dialogue's next turn.
+            const Base other{.tokens = prompt, .advice = {.session_key = first_user}};
+            f.cache.abandon(f.program, f.begin(other, shared));
+        }
+        Key follow = prompt;
+        for (std::uint32_t token = 100; token < 111; ++token) { follow.push_back(token); }
+        const Base two{.tokens = follow, .advice = {.session_key = second_session}};
+        second     = f.begin(two, shared);
+        next_input = f.program.add(follow, {f.program.host_block(16)}, Role::InputReplay);
+        f.cache.publish(f.program, second, next_input);
+        Key reply = follow;
+        reply.insert(reply.end(), {111, 112, 113});
+        next_endpoint = f.program.add(reply, {f.program.host_block(16)}, Role::Continuation);
+        f.cache.publish(f.program, second, next_endpoint);
+        f.cache.finish(f.program, second, two, f.next_order);
+    }
+
+    // Frees Host one more block at a time until `handle` goes; whether `kept` survived it.
+    bool releases_before(Handle handle, Handle kept) {
+        for (std::size_t step = 1; step < 8 && f.program.valid_checkpoint(handle); ++step) {
+            const auto victims = f.cache.host_victims(f.program, 16 * step, std::nullopt);
+            if (!victims) { return false; }
+            auto cursor = f.cache.begin_reclaim(f.program);
+            f.cache.commit_host_victims(f.program, *victims, cursor);
+        }
+        return !f.program.valid_checkpoint(handle) && f.program.valid_checkpoint(kept);
+    }
+};
+
+void test_dialogue_resumed_from_its_own_prompt_entry_keeps_its_new_prompt() {
+    SecondTurn turn;
+    require(turn.f.cache.retention(turn.second).reused,
+            "resuming from the end of the dialogue's own prompt was not a resume of the dialogue");
+    // The old prompt's entry only serves an edit of turn two; the new input point serves the next
+    // turn. Ranking that entry as a shared prefix kept it, and every later turn recomputed all
+    // the turns after it.
+    require(turn.releases_before(turn.shared, turn.next_input),
+            "a dialogue's own prompt entry outranked its next turn's input point");
+}
+
+void test_a_passed_prompt_entry_goes_before_the_turn_above_it() {
+    SecondTurn turn;
+    // As Native leaves it: the first turn's own points are gone, its prompt entry is not.
+    require(turn.f.cache.erase(turn.f.program, turn.input) &&
+                turn.f.cache.erase(turn.f.program, turn.endpoint),
+            "fixture could not drop the first turn's own points");
+    // The second turn's input point passed the old entry, which now only serves an edit of turn
+    // two: it costs less than even the latest reply.
+    const auto victims = turn.f.cache.host_victims(turn.f.program, 32, std::nullopt);
+    require(victims && *victims == std::vector<Handle>{turn.shared},
+            "a passed prompt entry was priced as the next turn's fallback");
+}
+
+void test_another_dialogue_using_a_prompt_entry_is_not_its_continuation() {
+    // The same session continues; an unrelated session's first use is shared use, and does not
+    // take the publishing dialogue's continuation retention.
+    SecondTurn same(7, 7);
+    require(same.f.cache.retention(same.second).reused,
+            "the publishing session's next turn was not a resume of the dialogue");
+    SecondTurn other(7, 8);
+    require(!other.f.cache.retention(other.second).reused,
+            "another session's first use of a prompt entry took the dialogue's retention");
+    require(other.releases_before(other.next_input, other.shared),
+            "a prompt entry another session used lost its shared-prefix retention");
+    // The publishing owner is gone (or never finished) when the entry is first used: the entry
+    // still remembers whose it is.
+    SecondTurn pruned(7, 8, 80, true);
+    require(!pruned.f.cache.retention(pruned.second).reused,
+            "a pruned publisher's session was forgotten with its owner");
+}
+
+// The first-use state machine of a published prompt entry, one row per transition (#769):
+// who uses it first decides whether that use resumes the dialogue or is sharing.
+void test_prompt_entry_first_use_transitions() {
+    struct Row {
+        const char* what;
+        std::optional<std::uint64_t> publisher, first_user, user;
+        bool publisher_gone;
+        bool continuation;
+    };
+    const Row rows[] = {
+        {"same dialogue first", 7, {}, 7, false, true},
+        {"no sessions at all", {}, {}, {}, false, true},
+        {"other session first", 7, {}, 8, false, false},
+        {"other session first, publisher pruned", 7, {}, 8, true, false},
+        {"other session used it, then the publisher", 7, 8, 7, false, false},
+        {"a third session used it, then the publisher", 7, 99, 7, false, false},
+    };
+    for (const auto& row : rows) {
+        SecondTurn turn(row.publisher, row.user, 80, row.publisher_gone, row.first_user);
+        require(turn.f.cache.retention(turn.second).reused == row.continuation, row.what);
+    }
+}
+
+void test_a_second_use_of_a_prompt_entry_shares_it() {
+    SecondTurn turn;
+    // Another request with the same prompt: now the entry is genuinely shared.
+    turn.f.use_shared(turn.shared);
+    require(turn.releases_before(turn.next_input, turn.shared),
+            "a prompt entry two requests used lost its shared-prefix retention");
 }
 
 void test_waiting_source_survives_catalog_replacement_and_transfers_ownership() {
@@ -2260,6 +2401,58 @@ void test_rewritten_dialogue_outlives_its_abandoned_branch() {
             "Host pressure evicted the live branch before the abandoned one");
 }
 
+// Volta builds only: extended_demand is the volta-revival port's (resource_manager.h).
+#if defined(NINFER_SM70)
+// Questions after a document whose checkpoint was refused: each question's capture sits at its
+// own prompt's end, a position nobody asked for before, but its prompt extends the document's,
+// which an earlier request processed. That is demand: a tier full of older, longer one-offs must
+// not refuse it as one more one-off, or every question re-reads the document.
+void test_question_after_an_unkept_document_displaces_stale_one_offs() {
+    Fixture f(3 * 64);
+    std::vector<Handle> one_offs;
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        one_offs.push_back(f.program.add(tokens(4000, 100'000 * (i + 1)), {f.program.host_block(64)},
+                                         Role::Continuation));
+        f.publish(one_offs.back());
+    }
+    const auto capture = [&](const Base& base, std::uint64_t request) {
+        const auto frontier = static_cast<std::uint32_t>(base.tokens.size());
+        const auto owner    = f.begin(base);
+        f.cache.observe_committed(base, request, 0, frontier);
+        const auto admission = f.cache.capture_admission(f.program, owner, base, frontier);
+        auto decision        = f.cache.begin_reclaim(f.program, admission);
+        auto victims = f.cache.host_victims(f.program, 64, std::nullopt, {}, {}, admission, &decision);
+        f.cache.abandon(f.program, owner);
+        return victims;
+    };
+    Base document{.tokens = tokens(2000, 900'000)};
+    document.captures = {2000};
+    require(!capture(document, 1), "fixture: a shorter one-off displaced a longer fresh one");
+
+    Base question{.tokens = concat(document.tokens, tokens(50, 950'000))};
+    question.captures = {2050};
+    const auto victims = capture(question, 2);
+    require(victims && victims->size() == 1 &&
+                std::find(one_offs.begin(), one_offs.end(), victims->front()) != one_offs.end(),
+            "a question extending an earlier request's document was refused as a one-off");
+
+    // A second, different question branches off the document: its capture would serve no later
+    // request, so it is priced as a one-off again.
+    Base sibling{.tokens = concat(document.tokens, tokens(50, 960'000))};
+    sibling.captures = {2050};
+    require(!capture(sibling, 3), "a sibling question was credited as the document's dialogue");
+
+    // A refinement of what a request resumed from is not new demand (see
+    // test_inherited_owner_heat_cannot_spend_a_full_other_continuation), nor is a short prompt.
+    Base short_doc{.tokens = tokens(600, 700'000)};
+    short_doc.captures = {600};
+    (void)capture(short_doc, 4);
+    Base short_question{.tokens = concat(short_doc.tokens, tokens(50, 750'000))};
+    short_question.captures = {650};
+    require(!capture(short_question, 5), "a 600-token prompt's continuation counted as demand");
+}
+#endif
+
 // A pause snapshot may also use the reserve, so its target (the snapshot's bytes less the free
 // reserve) can exceed the budget when later paused snapshots fill the reserve; releasing them is
 // part of reaching it (#398). Budget 100 full of history, reserve 40 full of one later snapshot.
@@ -2861,6 +3054,60 @@ void test_saturated_host_reclaim_work_stays_bounded() {
     }
 }
 
+// The same saturated tier holding whole dialogues, as a hosted server's does: each published its
+// input point and the public entry at the end of its prompt (#769). Every priced union asks which of
+// those entries a later input point has passed. Working that out per union read 52,875 checkpoint
+// keys in one step at 96 dialogues (v0.26.0; 304 before it), four times as many for twice the
+// dialogues, none of it counted by the pricing cap.
+std::uint64_t saturated_dialogue_key_reads(std::size_t dialogues) {
+    Fixture f(std::size_t{1} << 30U);
+    auto& program          = f.program;
+    program.run_unit       = 250;
+    program.state_capacity = 4096;
+    std::uint32_t next_token = 1;
+    std::size_t placed       = 0;
+    const auto on_host = [&](Key key, std::size_t block, Role role) {
+        const auto handle = program.add(std::move(key), {block}, role);
+        program.contents[handle.index].device_state = false;
+        program.contents[handle.index].main_pages   = 0;
+        return handle;
+    };
+    const auto block = [&] { return program.host_block_at(100 * placed++ + 25, 50); };
+    for (std::size_t d = 0; d < dialogues; ++d) {
+        const auto prompt = tokens(6 + static_cast<std::uint32_t>((d * 7) % 11), next_token);
+        const auto turn   = concat(prompt, tokens(1, next_token + 30));
+        next_token += 40;
+        const Base base{.tokens = turn, .advice = {.session_key = d + 1}};
+        const auto owner = f.begin(base);
+        const auto state = block();
+        f.cache.publish(program, owner, on_host(prompt, state, Role::InputReplay));
+        f.cache.publish(program, owner, on_host(prompt, state, Role::SharedPrefix));
+        f.cache.publish(program, owner, on_host(turn, block(), Role::Continuation));
+        f.cache.finish(program, owner, base, f.next_order);
+    }
+    for (std::uint32_t j = 0; j < 16; ++j) {
+        const auto handle = program.add(tokens(6 + j % 5, next_token));
+        next_token += 40;
+        program.contents[handle.index].demotion_bytes = 250;
+        f.publish(handle);
+    }
+    program.host_capacity        = 100 * placed + 100;
+    program.checkpoint_key_calls = 0;
+    require(f.cache.reclaim(program, {.state_slots = 1}) != ninfer::runtime::ReclaimProgress::Blocked,
+            "a reclaim over a tier of dialogues made no progress");
+    return program.checkpoint_key_calls;
+}
+
+void test_prompt_entries_are_looked_up_once_a_step() {
+    for (const std::size_t dialogues : {24, 48, 96}) {
+        const auto reads = saturated_dialogue_key_reads(dialogues);
+        std::cout << "saturated dialogues " << dialogues << ": checkpoint keys read=" << reads << std::endl;
+        // One pass over the entries and input points (half of the pairs can match), and the rest of
+        // the step's own reads.
+        require(reads <= dialogues * dialogues, "a reclaim step looked its prompt entries up for every priced union");
+    }
+}
+
 // A Host tier full of `residents` tiny, nearly worthless entries (one or two tokens of history
 // each, ten bytes) and `demotable` long device checkpoints (about 2,000 tokens) that need `bytes`
 // of Host each: preserving one is worth evicting bytes / 10 of the tiny entries. The greedy victim
@@ -3404,6 +3651,70 @@ void test_slow_store_read_is_not_a_discount() {
             "a store slower than recomputation changed the eviction order");
 }
 
+// A stored image is read whole, but only the checkpoint a request resumes from is copied to the
+// device (issue #288): the upload is priced on that checkpoint's transfers, with their copy count,
+// exactly as admission prices a cache source's, not on the whole image as one copy.
+void test_store_restore_uploads_only_the_selected_checkpoint() {
+    using ninfer::runtime::ContextResourceClass;
+    using ninfer::runtime::ContextTransferDirection;
+    using ninfer::runtime::ContextTransferRequirement;
+    using ninfer::runtime::kContextCostQ32One;
+    constexpr std::uint64_t GiB = 1ULL << 30U;
+    ninfer::runtime::ContextMachineCostModel costs;
+    costs.prefill.token_ns_q32 = 300'000 * kContextCostQ32One;                  // 0.3 ms per token
+    costs.store_read = {.batch_ns = 5'000'000, .ns_per_byte_q32 = kContextCostQ32One / 4}; // 4 GB/s
+    costs.transfer[1] = {.batch_ns = 10'000, .operation_ns = 10'000,
+                         .ns_per_byte_q32 = kContextCostQ32One};                // 1 GB/s
+    const Fixture::Cache cache(true, costs);
+
+    // A 4 GiB image of one conversation holds three checkpoints; the request's prompt (12,000
+    // tokens) matches the one at 10,000, whose State and KV are 1 GiB in two Host runs.
+    const std::uint64_t image = 4 * GiB;
+    const auto checkpoint     = [](std::uint32_t kv_copies) {
+        return std::vector<ContextTransferRequirement>{
+            {.resource  = ContextResourceClass::State,
+             .direction = ContextTransferDirection::HostToDevice,
+             .units     = 1,
+             .work      = {.payload_bytes = GiB / 8, .copy_operations = 1}},
+            {.resource   = ContextResourceClass::MainKV,
+             .direction  = ContextTransferDirection::HostToDevice,
+             .units      = GiB - GiB / 8,
+             .page_count = 1'000,
+             .work       = {.payload_bytes = GiB - GiB / 8, .copy_operations = kv_copies}}};
+    };
+    const auto contiguous = checkpoint(2);
+    const auto read       = costs.store_read_ns(image);
+    const auto restore    = cache.store_restore_ns(image, contiguous);
+    require(restore == read + costs.transfer_ns(ContextTransferDirection::HostToDevice,
+                                                {.payload_bytes = GiB, .copy_operations = 3}),
+            "the restore was not the whole image's read plus the checkpoint's upload");
+    // The upload is what admission charges for the same transfers once the image is imported.
+    Source imported{.transfers = contiguous};
+    require(restore - read == cache.source_cost_ns(imported),
+            "the hydration upload and admission priced the same transfers differently");
+    const auto whole = cache.store_restore_ns(image);
+    require(whole == read + costs.transfer_ns(ContextTransferDirection::HostToDevice,
+                                              {.payload_bytes = image, .copy_operations = 1}),
+            "a restore without the checkpoint's transfers is no longer the whole image as one copy");
+
+    // The choice it changes: restoring and prefilling the last 2,000 tokens against prefilling all
+    // 12,000. Priced on the whole image the restore loses; priced on the checkpoint it wins.
+    const auto prefill = [&](std::uint32_t tokens) {
+        return costs.prefill_ns(ninfer::runtime::make_prefill_work(0, tokens, 0, 0, 0));
+    };
+    require(whole + prefill(2'000) >= prefill(12'000),
+            "fixture: the whole-image price already favoured the restore");
+    require(restore + prefill(2'000) < prefill(12'000),
+            "the selected checkpoint's restore was priced above recomputing it");
+
+    // A checkpoint whose pages are split into many runs costs its copies: 200,000 copies at 10 us
+    // are 2 s, past the 1 GiB's 1.07 s at 1 GB/s.
+    const auto fragmented = cache.store_restore_ns(image, checkpoint(200'000));
+    require(fragmented == read + 10'000 + 200'001ULL * 10'000,
+            "a fragmented checkpoint's upload did not cost its copy operations");
+    require(fragmented > restore, "a fragmented checkpoint was priced like a contiguous one");
+}
+
 // Write-on-evict: before a committed release takes a point, the store is shown every inactive,
 // live continuation that loses it, with all of its points still valid.
 void test_release_offers_live_continuations_before_their_points_go() {
@@ -3808,6 +4119,7 @@ int main() {
         test_held_progress_anchor_is_retired_when_the_hold_ends();
         test_candidate_memo_cuts_victim_selection_work();
         test_saturated_host_reclaim_work_stays_bounded();
+        test_prompt_entries_are_looked_up_once_a_step();
         test_one_shot_capture_into_a_full_host_tier();
         test_unproven_one_off_history_ages_out();
         test_fresh_unproven_history_is_not_churned();
@@ -3837,6 +4149,9 @@ int main() {
         test_proven_deep_progress_survives_a_shallow_fallback_and_fork();
         test_consuming_rewind_resets_proven_progress_to_the_adopted_prefix();
         test_rewritten_dialogue_outlives_its_abandoned_branch();
+#if defined(NINFER_SM70)
+        test_question_after_an_unkept_document_displaces_stale_one_offs();
+#endif
         test_delayed_older_rewrite_does_not_supersede_a_newer_owner();
         test_failed_demotion_releases_superseded_history_before_the_live_branch();
         test_demotion_quotes_only_placeable_host_bytes();
@@ -3869,6 +4184,11 @@ int main() {
         test_private_role_wins_same_position_without_erasing_shared();
         test_resume_preserves_owner_and_does_not_create_a_hit();
         test_rewind_evaluation_preserves_sources_until_binding();
+        test_dialogue_resumed_from_its_own_prompt_entry_keeps_its_new_prompt();
+        test_a_passed_prompt_entry_goes_before_the_turn_above_it();
+        test_a_second_use_of_a_prompt_entry_shares_it();
+        test_another_dialogue_using_a_prompt_entry_is_not_its_continuation();
+        test_prompt_entry_first_use_transitions();
         test_waiting_source_survives_catalog_replacement_and_transfers_ownership();
         test_waiting_sources_preserve_other_readers_and_obey_revocation_order();
         test_waiting_retention_allows_demotion_but_not_optional_deletion();
@@ -3897,6 +4217,7 @@ int main() {
         test_named_session_invalidation();
         test_named_session_rewrite_retires_old_branch();
         test_slow_store_read_is_not_a_discount();
+        test_store_restore_uploads_only_the_selected_checkpoint();
         test_release_offers_live_continuations_before_their_points_go();
         test_release_of_a_shallower_point_is_not_offered();
         std::cout << "ok\n";

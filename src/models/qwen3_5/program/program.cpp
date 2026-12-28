@@ -179,6 +179,11 @@ Program::inspect_source(const RequestBasePlan& base, std::optional<CheckpointHan
     return impl_->inspect_source(base, checkpoint, consume_source, private_points, retired_points);
 }
 
+std::vector<runtime::ContextTransferRequirement>
+Program::stored_checkpoint_transfers(std::uint32_t frontier) const {
+    return impl_->stored_checkpoint_transfers(frontier);
+}
+
 PrefixShortlistKey Program::checkpoint_key(CheckpointHandle h, std::uint32_t f) const {
     return impl_->checkpoint_key(h, f);
 }
@@ -441,6 +446,12 @@ CheckpointImage Program::export_checkpoints(std::span<const CheckpointHandle> po
     return image;
 }
 
+std::uint64_t Program::checkpoint_image_bytes(std::span<const CheckpointHandle> points,
+                                              const std::optional<PreparedSessionKey>& session,
+                                              std::string_view binding) const {
+    return impl_->checkpoint_image_bytes(points, session, binding);
+}
+
 std::size_t Program::checkpoint_image_host_bytes(std::span<const std::uint8_t> image,
                                                  std::string_view binding) const {
     return impl_->checkpoint_image_host_bytes(image, binding);
@@ -484,7 +495,8 @@ std::size_t prepare_vision_overlay(const execution::Parameters& parameters, Devi
         throw std::logic_error("overlay Vision model has no pinned tower or weight pool");
     }
     const detail::VisionWorkspacePlan window_plan = execution::plan_vision_window_workspace(
-        parameters, detail::vision_item_token_bound(options.max_context, features));
+        parameters, detail::vision_item_token_bound(
+                        options.max_context, *parameters.model.config().vision, features));
     const std::size_t window    = execution::vision_window_bytes(*layout, window_plan);
     constexpr std::size_t chunk = EvictableWeightPool::kChunkBytes;
     const std::size_t aligned   = (window + chunk - 1) / chunk * chunk;

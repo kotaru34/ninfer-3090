@@ -189,7 +189,7 @@ int main() {
                       "server thinking budget missing");
     failures += check(server.at("server").at("reasoning_loop") == "conclude",
                       "server reasoning-loop guard missing");
-    failures += check(server.at("engine").at("kv_cache") == "fp8-e4m3-row256", "KV type missing");
+    failures += check(server.at("engine").at("kv_cache") == "fp8", "KV type missing");
     options.kv_cache        = ninfer::KvCacheStorage::Nvfp4Group16;
     engine_options.kv_cache = options.kv_cache;
     memory.kv_cache         = options.kv_cache;
@@ -798,6 +798,17 @@ int main() {
                               Json{{"bytes", 0}, {"seconds", 0.0}},
                       "first-output transfer resource, direction or integer precision changed");
 
+    GenerationOutcome lookup = outcome;
+    lookup.metrics.speculative_backend = ninfer::SpeculativeBackend::None;
+    lookup.metrics.speculative_ngram_draft_tokens = 7;
+    const auto compact = format_request_done(context, lookup);
+    failures += check(compact.find("speculative=lookup") != std::string::npos &&
+                          compact.find("ngram 40 rounds 540/600") != std::string::npos,
+                      "standalone lookup counters missing from compact log");
+    lookup.metrics.speculative_ngram_draft_tokens = 0;
+    failures += check(format_request_done(context, lookup).find("speculative=off") != std::string::npos,
+                      "ordinary decode should report speculation off");
+
     const OperationalRecord pretty_done = render_request_done(context, outcome);
     failures += check(
         pretty_done.message ==
@@ -1134,6 +1145,24 @@ int main() {
     running.current.running_requests = 1;
     failures += check(throughput_report_has_activity(running),
                       "a running request makes the interval loggable");
+
+    // A queue yield that lost its promised snapshot (#358) is a warning of its own, written once per
+    // interval in which the counter rose, and it alone makes the interval loggable.
+    ThroughputReport lost = idle;
+    lost.previous.prefill_yield_snapshot_losses = 1;
+    lost.current.prefill_yield_snapshot_losses  = 3;
+    const auto lost_record = render_yield_snapshot_losses(lost);
+    failures += check(lost_record && lost_record->severity == OperationalSeverity::Warning &&
+                          lost_record->message.find("lost its snapshot | 2 pauses (3 total)") !=
+                              std::string::npos,
+                      "a lost yield snapshot is not logged as a warning with its counts");
+    failures += check(throughput_report_has_activity(lost),
+                      "a lost yield snapshot alone must make the interval loggable");
+    ThroughputReport kept = idle;
+    kept.previous.prefill_yield_snapshot_losses = 3;
+    kept.current.prefill_yield_snapshot_losses  = 3;
+    failures += check(!render_yield_snapshot_losses(kept) && !render_yield_snapshot_losses(idle),
+                      "a yield warning was written with no new lost snapshot");
 
     ThroughputReport zero_rounds;
     const Json zero_rounds_json =

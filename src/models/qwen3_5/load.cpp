@@ -86,7 +86,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
                                 std::string(options.speculative_component()));
         draft_parameters.second = bindings.weights.size();
     }
-    if (options.proposal_enabled()) {
+    if (binds_proposal_head(options, text.architecture)) {
         const auto& proposal = reader.directory().component("text").proposal;
         if (!proposal) {
             throw artifact::ArtifactError("selected proposal head is absent from artifact");
@@ -334,9 +334,15 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                             static_cast<std::size_t>(materialization.evictable_tail_bytes),
                     });
     }
-    auto backing = artifact::materialize(*data->materialization.source,
-                                         std::move(data->materialization), device, observer,
-                                         std::move(pool), materialize);
+    // The Vision tower is copied out of the pinned block and --hot-embedding-rows reads its table
+    // through mapped_device_pointer. Glimmer's embedding gather reads the block at its Host
+    // address.
+    artifact::MaterializeOptions materialize_options = materialize;
+    materialize_options.registered_pinned_block =
+        data->config.text.architecture != Architecture::Glimmer;
+    auto backing =
+        artifact::materialize(*data->materialization.source, std::move(data->materialization),
+                              device, observer, std::move(pool), materialize_options);
     auto bound   = loading::resolve_weights(std::move(data->pending), backing);
     std::optional<VisionOverlayLayout> vision_overlay;
     if (data->options.overlay_vision()) {

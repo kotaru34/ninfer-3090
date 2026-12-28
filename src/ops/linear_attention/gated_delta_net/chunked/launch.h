@@ -5,6 +5,7 @@
 #include "core/layout.h"
 #include "ops/common/math.h"
 #include "ops/linear_attention/gated_delta_net/common.h"
+#include "ninfer/card_profile.h"
 
 #include <cuda_bf16.h>
 #include <cstddef>
@@ -21,11 +22,8 @@ inline constexpr int kMinTokens = 16;
 // and the sequential kernel, which keeps the whole update in FP32, is both faster and closer to
 // exact -- Qwen3.8-27B on a V100: prefill +3.6-4% at 1k-4k-token prompts with identical greedy
 // output, and perplexity 6.00650 against 6.00980 (2,292 tokens, ctx 1024/512).
-#if defined(NINFER_SM70)
-inline constexpr int kPrefillMinTokens = std::numeric_limits<int>::max();
-#else
-inline constexpr int kPrefillMinTokens = kMinTokens;
-#endif
+inline constexpr int kPrefillMinTokens =
+    kCardProfile.gdn_chunked_prefill ? kMinTokens : std::numeric_limits<int>::max();
 inline constexpr float kNormEps = 1.0e-6F;
 
 struct Arguments {
@@ -105,5 +103,13 @@ void launch_prepare(const Arguments& args, QkChunk* qk, ControlChunk* control, b
 void launch_recurrence(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
                        DeviceExecutionView execution, GdnHeadMap map = GdnHeadMap::Blocked);
 int value_tile(int value_heads, int multiprocessor_count);
+
+// Native Volta FP16 WMMA chunked GDN (kBt = 64): active on sm_70 when NINFER_SM70_GDN_CHUNKED=1
+// (or NINFER_SM70_TENSOR_CORES=1 unless NINFER_SM70_GDN_CHUNKED=0).
+bool volta_chunked_enabled() noexcept;
+std::size_t volta_chunked_workspace_bytes(std::int32_t qk_heads, std::int32_t value_heads,
+                                          std::int32_t tokens);
+void launch_volta_chunked(const Arguments& args, bool normalize_qk, GdnHeadMap map, void* workspace,
+                          std::size_t workspace_bytes, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail::gated_delta_net::chunked

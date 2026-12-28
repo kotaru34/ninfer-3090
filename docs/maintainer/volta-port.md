@@ -13,6 +13,13 @@ emulates the instructions underneath it.
 
 ## What the port changes
 
+Host code reads every choice that differs between the cards from `include/ninfer/card_profile.h`: defaults,
+column limits and which route comes first, one table for the V100 and one for the RTX 3090. Both tables, and
+both branches of code that reads them, compile in every build, and `ninfer_card_profile_test` checks both in
+the host-only CI job. To change a V100 choice, edit `kVoltaProfile`; a choice only one card needs is a new field with a
+value for each. Only device code whose instructions one card lacks, and the launchers of kernels only one
+card builds, still choose with `#if defined(NINFER_SM70)`.
+
 | Piece | Where | What it does on sm_70 |
 |---|---|---|
 | Instruction emulation | `src/ops/common/volta_compat.cuh`, dispatched from `mma.cuh`, `memory.cuh`, `math.cuh` | `ldmatrix` x2/x4 (plain and `.trans`) from warp shuffles and `ld.shared`; `mma` m16n8k16 BF16 and FP16, m16n8k8 TF32, m16n8k32 and k16 S8 (`dp4a`), m16n8k64 S4 (nibbles split to bytes, `dp4a`), the FP16-accumulate form; `cp.async` as a synchronous copy |
@@ -21,8 +28,8 @@ emulates the instructions underneath it.
 | Shared-memory limit | `ops/common/smem_limit.h`, `NINFER_SM70` from CMake | `kMaxDynamicSharedBytes` is 96 KiB on Volta and 99 KiB elsewhere. Every schedule static-asserts against it, so a schedule that cannot launch fails to compile |
 | Build gates | root `CMakeLists.txt`, `src/ops/CMakeLists.txt`, `softmax_attention/sources.cmake`, the Qwen3.5 startup check | arch 70 takes the sm_8x path (no PDL, FP8 A8 and NVFP4 A4 stubbed) |
 | `sigmoid_approx` | `ops/common/math.cuh` | `tanh.approx` is sm_75; Volta uses `1 / (1 + exp(-x))` |
-| Decode GEMVs | `ops/linear/common/stream_gemv.cuh` (+ `stream_gemv_decode.cuh`, `Q4StreamFormat` / `Q5StreamFormat` / `Q6StreamFormat` / `Q8StreamFormat` in the row-split storage headers) | every Q4/Q5 T = 1 GEMV, routed from `launch_q4_a16_gemv`, `launch_q5_a16_gemv`, the Q4 SwiGLU pair and the Q5 residual linear; the Q6 head from `launch_q6_gemv_t1`; and T = 2..8 (speculative verification) from the Q4/Q5 `linear_add`, Q4 SwiGLU, Q6 head and Q8 sliced-K launchers. See "Decode" below. See "Decode" below |
-| Decode routes for the fused input projections and Q4 `linear_add` | `q4_q5_gdn_input_plan.cpp`, `q4_q5_attn_input_plan.cpp`, `q4_linear_add.cu` | T = 1..6 (input projections) and T = 1 (`linear_add`) take their GEMV/SIMT schedules instead of the emulated small-T `mma` |
+| Decode GEMVs | `ops/linear/common/stream_gemv.cuh` (+ `stream_gemv_decode.cuh`, `Q4StreamFormat` / `Q5StreamFormat` / `Q6StreamFormat` / `Q8StreamFormat` in the row-split storage headers) | every Q4/Q5 T = 1 GEMV, routed from `launch_q4_a16_gemv`, `launch_q5_a16_gemv`, the Q4 SwiGLU pair and the Q5 residual linear; the Q6 head from `launch_q6_gemv_t1`; and T = 2..8 (speculative verification) from the Q4/Q5 `linear_add`, Q4 SwiGLU, Q6 head and Q8 sliced-K launchers. See "Decode" below |
+| Decode routes for the fused input projections and Q4 `linear_add` | `q4_q5_gdn_input_routes.h`, `q4_q5_attn_input_routes.h`, `q4_linear_add.cu` | T = 1..6 (input projections) and T = 1 (`linear_add`) take their GEMV/SIMT schedules instead of the emulated small-T `mma` |
 
 The mma emulations accumulate in FP32 (INT32 for the integer shapes) exactly as the instruction
 does, so results match the hardware up to summation order. `mma_f16_acc16` rounds once at the end
@@ -79,7 +86,8 @@ The model's weight floor at 879 GB/s is 17.4 ms per token (`tools/perf_model.py`
 but the 27B calls the fused ops (`gdn_input_proj`, `attn_input_proj`, `linear_add`) whose plans
 kept their sm_86 routes: emulated small-T `mma` at T = 1, compute-bound at ~6.5 TFLOP/s because a
 T = 1 tile still pays for 16 padded columns. Those were ~43 of 67 ms per token. Each plan now has a
-`NINFER_SM70` table that sends decode to the GEMV/SIMT schedule it already had.
+V100 table (`q4_q5_gdn_input_routes.h`, `q4_q5_attn_input_routes.h`) that sends decode to the GEMV/SIMT
+schedule it already had.
 
 **Why the GEMVs needed their own kernel.** With `mma` gone, the Q4/Q5 GEMVs ran at 35-61% of the
 read rate. They are instruction-bound on Volta, not memory-bound: every weight went through an
@@ -181,6 +189,30 @@ measured for `qsa/attention_wide_hmma.cu`:
   columns, where a fourth spilled) take 16-key tiles in turn, double-buffered in shared memory, and
   merge in shared memory at the end. Holding the next tile in registers instead took the kernel to
   255 registers with spills and ran ~1.8x slower.
+- Split caps follow the device (`NINFER_SM70_ATTN_WAVE_CAP`, on by default). 20 splits x 4 KV
+  heads is 80 CTAs, one wave on an 80-SM V100 but 1.18 waves on a 68-SM CMP 100-210: twelve CTAs run
+  a second wave that costs a whole CTA duration. `sm70_hmma_splits()` takes SMs / 4 (20 on 80 SMs,
+  17 on 68) and divides that budget across the batch, with at least one split per row.
+  For two, three and four rows on 80 SMs that gives 10, 6 and 5 splits per row. The CUDA-core INT8 partial kernels (128 registers x 256 threads) also run two CTAs per
+  SM, so the 3090-sized 41-split cap (164 CTAs) is 1.03 waves on 80 SMs and 1.21 on 68: at one
+  sequence the cap becomes one two-CTA-per-SM wave of the device (never below the page-table
+  bound), and for several sequences the wave-filling split search `causal_small_t_wave_filled_splits`
+  of the 3090 path now also runs on `sm_70` for the INT8 cache. `NINFER_SM70_HMMA_SPLITS=N` forces
+  the per-row tensor-core count, and `NINFER_SM70_ATTN_WAVE_CAP=0` restores the previous caps. The split
+  count changes the summation order of the reducer, so output is not bit-identical across the
+  switch.
+  Contributor's figures, NVIDIA CMP 100-210 (68 SMs, 120 W cap, power-bound, so ratios matter more
+  than absolutes), `ninfer_causal_softmax_attention_bench --entry append --geometry d256-h24-kv4
+  --kv-dtype int8 --batch 1 --mapping fragmented --execution graph --cache cold --warmup 10
+  --repeat 61`, median us per layer call, best of two interleaved runs, switch off -> on, four
+  tokens: 2K keys 68.6 -> 66.6; 8K 217 -> 138; 16K 344 -> 228; 40K 744 -> 464; 98K 1,626 -> 1,120;
+  one token: 8K 137 -> 100, 16K 243 -> 180, 40K 505 -> 382, 98K 1,067 -> 896. Serve, MTP3 with INT8
+  KV, one stream, tok/s ABBA (on / off / off / on): 2K 62.7 / 64.1 / 63.3 / 59.3, 17K
+  53.9 / 53.6 / 53.3 / 52.7, 45K 56.5 / 54.2 / 50.7 / 54.5. Both 2K on legs were slower than
+  both off legs. On an 80-SM V100, the one-row tensor-core cap stays at 20 and the CUDA-core
+  cap moves from 41 to 40. Multiple rows can change the tensor-core count on either device.
+  See the [80-SM results](../tesla-v100.md#int8-attention-split-caps-on-an-80-sm-v100) for all
+  four batch sizes, including the slower cases.
 - QK takes the Hadamard-rotated query in FP16 (per row, scaled by a power of two so its absmax
   lands in [2^7, 2^8)) against the key codes widened exactly to FP16, summed per 64-group in FP32
   and scaled by the group scale in FP32. PV folds the value scale into the probability,
@@ -346,8 +378,9 @@ against the {0, +1, -2, -1} byte table, and reuses them for every column of the 
 wider T in 8-column launches); each column's 32 activation bytes are reused for the warp's 4 rows
 (`NINFER_SM70_T2_DP4A_ROWS=1|2|4|8`). The int32 chunk sum is converted by riding on the bit pattern
 of 1.5 x 2^23 (one FADD instead of a quarter-rate I2F) and scaled by row x column group scale in
-FP32. A column's result depends only on K, so a verify round reproduces decode bit for bit
-(decode-path KLD at T = 1 and T = 3 identical). Operator, CMP 100-210, random weights against an
+FP32. A column's result depends only on K, so a dp4a verify round reproduces dp4a decode bit for
+bit (decode-path KLD at T = 1 and T = 3 identical). The tensor-core route below sums in a
+different order and does not reproduce these bits. Operator, CMP 100-210, random weights against an
 FP64 oracle (max relative error 1.1e-5), T = 1: 34,816 x 5,120 693 GB/s, 5,120 x 17,408 619,
 12,288 x 5,120 616, vocabulary head 248,320 x 5,120 794 GB/s; T = 2 470-670, T = 4 300-460, T = 8
 130-240 on the large shapes (latency-bound at ~120 registers, 16 warps per SM). Serve (Ternary Bonsai 2.5 27B,
@@ -364,6 +397,26 @@ sides, so only the decode kernel differs, the KLD against the emulated kernel is
 own, not the prefill route's. Decode (T = 1) and verify (T = 3) score identically. A shape outside the kernel's
 contract (rows not whole `kT2Dp4aWarps` x rows blocks, or K not whole 1,024-value warp chunks) stays
 on the emulated kernel (`dp4a_admits`) instead of throwing at launch.
+
+**Ternary verify on the tensor cores (`NINFER_SM70_T2_HMMA`, on by default in an `sm_70` build).**
+`dp4a` is linear in the column count, so an MTP3 round cost about 2.3 plain decode steps.
+`t2_small_t_hmma.cuh` keeps the quantiser's activation codes, parents and epilogues and replaces
+the integer dot with `mma.sync.m8n8k4` FP16 (exact: the codes are small integers). Two bits of a code
+shifted into the sign and exponent field of a half and masked give twice the ternary value, two
+instructions per FP16 pair; the activation codes are written by the quantiser in a plane laid out
+for the MMA's k slots and staged per warp through shared memory (read straight from global memory
+they held the kernel near 260 GB/s, staged it reaches 330-400 on the wide shapes, flat in T). A tile
+is 8 columns, a call of 2-16 columns takes one or two (`kT2HmmaMaxTokens`). Each 64-k group is summed
+exactly in FP32 by the MMA and rescaled in k order, so a column's result depends only on K and the
+shape's k-split, never on T or on the other columns in the launch: every verify width reproduces the
+same per-column bits, but not the `dp4a` kernel's bits (a different summation order of the scaled
+group sums). `hmma_min_cols` picks the narrowest call per shape from the CMP crossover (K of
+6,144 or more from two columns, the 7,168..34,816-row text layers from three, the 248,320-row head
+from six); `NINFER_SM70_T2_HMMA_MIN` overrides it and `NINFER_SM70_T2_HMMA=0` keeps everything on
+`dp4a`. The [80-SM sweep](../tesla-v100.md#ternary-verification-on-an-80-sm-v100) shows a later
+crossover on the long-K shapes at 150 W. The KLD measurements above that sweep are from the CMP.
+`t2_a8_small_t_hmma(T)` is the
+predicate the routing test pins (false at 1 and 17, true at 2, 4, 16).
 
 ### Decode: Qwen3.8-Flash-Next
 
@@ -932,6 +985,24 @@ and sums.
 Thermals: sustained prefill holds the card at its 200 W cap and took a passively cooled V100 from
 40 to 75 C in about a minute; measure in short runs without forced airflow.
 
+#### The 27B models after the volta-revival-35B port (2026-12-16)
+
+The `sm_70` kernels ported from [volta-revival-35B](https://github.com/ddominet/volta-revival-35B) for Qwen4-35B-A3B
+(see [qwen4-exp-model.md](qwen4-exp-model.md#prompt-processing-from-volta-revival-35b-tesla-v100-2026-12-16)) also
+make the dense 27B models' served prefill 4-6% faster. `ninfer-serve`, `--prefill-chunk 2048`, INT8 KV, a
+262,144-token context, one request, needle-recall prose (prompt tokens over time to first token), 200 W, no thermal
+throttling, A B B A, every answer correct:
+
+| Prefill, tok/s | 8K tokens | 30K | 72.8K |
+|---|---:|---:|---:|
+| **Qwen3.8-27B NVFP4 QAD** (MTP3 + draft head, cuBLAS prefill), port | **1,129-1,145** | **923-934** | **766-767** |
+| the same, master | 1,063-1,077 | 878-887 | 736 |
+| **Ternary Bonsai 2.5 27B** (MTP3), port | **1,080-1,094** | **899-907** | **746-748** |
+| the same, master | 1,017-1,033 | 856-863 | 717-718 |
+
+Decode did not change beyond the spread of accepted drafts. Flash-Next's prefill is unchanged (900-938 tok/s at 8K
+on both builds).
+
 #### Flash-Next: the tensor-core route (`NINFER_SM70_TENSOR_CORES=1`)
 
 Qwen3.8-Flash-Next's prefill linears are BF16 (hyper-connection, PLE, router, indexer, MTP
@@ -1376,3 +1447,19 @@ Q5 5,120 x 17,408 217-240 against 204-213, Q4 4,096 x 5,120 77 against 57-58; on
    408-435 at 8): `sparse_moe`'s small-T route (2-46 tokens) costs about the same per token from eight tokens
    up on this card. Next: a V100 small-T MoE route that shares expert reads across tokens (the grouped prefill
    route's floor is 20 tokens, tuned on an RTX 5090).
+
+### D128 attention and rotary embedding
+
+The uniform `--kv-dtype k8i4` cache for the [128,32,2] attention profile uses
+unrotated INT8 keys and packed signed INT4 values in the normalized-Hadamard basis. The merge
+(or the FP16 tensor-core path's output conversion) rotates each output row back. At batch one, global attention
+with up to eight query columns and at most 8192 reserved visible keys consumes
+the packed pages directly. The single-column gated operation rounds attention
+to BF16 before applying the sigmoid gate. The specialized rotary path distributes
+the 34 heads across thread blocks for short full-dimension rotations.
+
+Set `NINFER_SM70_FLASH_D128=1` before startup to opt in to the FP16 tensor-core
+prompt path. This changes intermediate rounding. It requires batch one and global
+attention with at least 17 columns for k8i4 or 65 columns for BF16. The BF16 route
+through 64 columns retains tree verification masks. Sliding windows retain the
+standard attention path.

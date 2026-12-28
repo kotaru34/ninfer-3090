@@ -385,6 +385,9 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready,
             "Prompt tokens those steps left for later steps.");
     COUNTER(prefill_yields, "prefill_yields_total",
             "Prefills paused so a short request at the head of the queue could be admitted.");
+    COUNTER(prefill_yield_snapshot_losses, "prefill_yield_snapshot_losses_total",
+            "Of those, pauses that lost their snapshot after it was promised, so the prefill "
+            "recomputes its progress. Expected zero; a rise is a bug.");
     COUNTER(deferred_prefill_turns, "deferred_prefill_turns_total",
             "Worker cycles that skipped their prefill step to give decode rounds their share.");
     COUNTER(sliced_prefill_steps, "sliced_prefill_steps_total",
@@ -530,6 +533,14 @@ std::string Metrics::render(const RuntimeStats& stats, bool ready,
             "Shared prefixes (system or tools prompts) written to the store.");
     COUNTER(context_store_shared_export_seconds, "context_store_shared_export_seconds_total",
             "Engine worker time spent copying shared prefixes out for the store.");
+    COUNTER(context_store_streamed_writes, "context_store_streamed_writes_total",
+            "Images written to the store straight from the cache, a chunk at a time, while the Engine "
+            "had nothing else to run (never held whole in RAM).");
+    COUNTER(context_store_streams_abandoned, "context_store_streams_abandoned_total",
+            "Streamed writes stopped because a request arrived (written again later).");
+    COUNTER(context_store_buffer_refusals, "context_store_buffer_refusals_total",
+            "Images not copied out for the background writer because they would have taken it past its "
+            "RAM budget (--context-store-buffer-mib).");
     GAUGE(context_store_read_bytes_per_second, "context_store_read_bytes_per_second",
           "Read rate the cache cost model assumes for the context store, learned from reads.");
     GAUGE(context_store_remote_images, "context_store_remote_images",

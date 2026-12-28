@@ -253,20 +253,20 @@ PinnedResultPool::PinnedResultPool(std::size_t initial, std::size_t maximum,
     buffers_.reserve(maximum);
     free_.reserve(maximum);
     for (std::size_t index = 0; index < initial; ++index) {
-        buffers_.push_back(std::make_unique<PinnedHostBuffer>(slot_bytes));
+        buffers_.push_back(std::make_unique<RegisteredHostBuffer>(slot_bytes));
         free_.push_back(index);
     }
 }
 
 PinnedResultPool::Handle PinnedResultPool::acquire() {
     if (free_.empty() && buffers_.size() < maximum_) {
-        buffers_.push_back(std::make_unique<PinnedHostBuffer>(slot_bytes_));
+        buffers_.push_back(std::make_unique<RegisteredHostBuffer>(slot_bytes_));
         free_.push_back(buffers_.size() - 1);
     }
     if (free_.empty()) { throw std::logic_error("pinned Vision result pool has no free slot"); }
     const std::size_t index = free_.back();
     free_.pop_back();
-    const PinnedHostBuffer& buffer = *buffers_[index];
+    const RegisteredHostBuffer& buffer = *buffers_[index];
     return Handle(*this, index,
                   std::span<std::byte>(static_cast<std::byte*>(buffer.data()), buffer.size()));
 }
@@ -354,7 +354,8 @@ VisionParameters VisionWeightStream::window_parameters(const VisionParameters& h
     VisionParameters out = host;
     const GroupRebase prelude(block_, layout_.prelude, prelude_);
     prelude(out.patch_embedding);
-    prelude(out.patch_embedding_bias);
+    if (out.patch_embedding_bias.data != nullptr) { prelude(out.patch_embedding_bias); }
+    if (out.pre_norm) { prelude(*out.pre_norm); }
     prelude(out.position_embedding);
     for (std::size_t index = 0; index < out.layers.size(); ++index) {
         const GroupRebase rebase(block_, layout_.layers[index], slot_[index % 2]);
@@ -374,8 +375,9 @@ VisionParameters VisionWeightStream::window_parameters(const VisionParameters& h
     merger(out.merger_norm);
     merger(out.merger_fc1);
     merger(out.merger_fc2);
-    merger(out.merger_fc1_bias);
-    merger(out.merger_fc2_bias);
+    if (out.merger_fc1_bias.data != nullptr) { merger(out.merger_fc1_bias); }
+    if (out.merger_fc2_bias.data != nullptr) { merger(out.merger_fc2_bias); }
+    if (out.projection) { merger(*out.projection); }
     return out;
 }
 

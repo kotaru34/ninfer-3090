@@ -216,8 +216,9 @@ void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_
     }
     state.execution.work.reset();
     Tensor logits = state.execution.io.logits.slice(1, 0, 1);
-    project(hidden, state.execution.parameters.text.output_head, logits, state.execution.work,
-            state.execution.device.stream);
+    project_logits(hidden, state.execution.parameters.text.output_head,
+                   state.execution.parameters.model.config().text, logits, state.execution.work,
+                   state.execution.device.stream);
     CUDA_CHECK(cudaMemcpyAsync(state.execution.io.pos.data, &absolute_position,
                                sizeof(absolute_position), cudaMemcpyHostToDevice,
                                state.execution.device.stream));
@@ -385,10 +386,10 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
 
     // An ordinary batch: a Program without speculation, or an MTP Program's plain round (a batch
     // width that drafts nothing), which committed its head's cache with the round.
-    const bool ordinary_batch =
-        speculative_backend == SpeculativeBackend::None ||
-        (speculative_backend == SpeculativeBackend::Mtp && lanes.front() < max_concurrency &&
-         requests[lanes.front()].pending.kind == PendingKind::Ordinary);
+    const bool ordinary_batch = ((speculative_backend == SpeculativeBackend::None ||
+                                  speculative_backend == SpeculativeBackend::Mtp) &&
+                                 lanes.front() < max_concurrency &&
+                                 requests[lanes.front()].pending.kind == PendingKind::Ordinary);
     if (ordinary_batch) {
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             const std::uint32_t lane = lanes[row];
@@ -409,7 +410,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         return timing.finish();
     }
 
-    if (!replay_fold) {
+    if (has_linear_attention() && !replay_fold) {
         throw std::logic_error("speculative pending batch has no ReplaySSM records");
     }
 
@@ -464,7 +465,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
         timing.resume_submit();
         const std::span<const ops::GdnReplayFoldRow> fold_span(fold_rows.data(), lanes.size());
         // Each StateImage shard folds its own layers on the stream of the device that holds it.
-        {
+        if (has_linear_attention()) {
             const RankBinding bind(device, state_images->shard(0).rank);
             round_replay_fold(verify_drafts)
                 .execute(fold_span, compute_streams[state_images->shard(0).rank]);
@@ -493,7 +494,16 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             }
         }
 
-        if (needs_hidden_correction) {
+        if (speculative_backend == SpeculativeBackend::None) {
+            // A lookup round has no neural drafter or recurrent state. Only the frontend
+            // knows where a stop inside the accepted prefix leaves the continuation.
+            if (!discarded[0]) {
+                auto hidden =
+                    io.ordinary->hidden.slice(1, static_cast<int>(accepted_tokens[0] - 1), 1);
+                ops::scatter(hidden, io.ordinary->state_destination_slots.slice(0, 0, 1),
+                             state_images->continuation_hidden_store(), device.stream);
+            }
+        } else if (needs_hidden_correction) {
             const auto batch = static_cast<std::int32_t>(lanes.size());
             Tensor selector_tensor;
             Tensor hidden;
@@ -572,7 +582,9 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             const std::uint32_t committed  = accepted_tokens[row];
             settle_state_fork(sequence);
             const TokenId* token_base =
-                speculative_backend == SpeculativeBackend::Mtp
+                speculative_backend == SpeculativeBackend::None
+                    ? ordinary_host_egress->sampled_tokens.data()
+                : speculative_backend == SpeculativeBackend::Mtp
                     ? mtp_host_egress->licensed_tokens.data() + row * width
                     : dflash_host_egress->licensed_tokens.data() + row * width;
             sequence.ledger.insert(sequence.ledger.end(), token_base, token_base + committed);
@@ -596,7 +608,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                             mtp_host_egress->next_drafts[step * max_concurrency + row];
                     }
                 }
-            } else {
+            } else if (is_masked_draft_backend(speculative_backend)) {
                 sequence.dflash_context_frontier =
                     terminal[row] ? sequence.execution_frontier : pending.base_E;
             }
@@ -974,7 +986,7 @@ execution::PrefillContext ProgramImpl::prefill_context(SequenceState& sequence,
                                                        Tensor* rewrite_capture_hidden_ptr) {
     RequestControl::Prefill& staged = *request.prefill;
     execution::PrefillContext schedule_state{
-        {device, parameters, work, state_images->linear(0),
+        {device, parameters, work, state_images->linear_or_null(0),
          replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
          proposal_head, stage_runtime.get(), nullptr, lora_columns(sequence)},
         text_kv_view(sequence),

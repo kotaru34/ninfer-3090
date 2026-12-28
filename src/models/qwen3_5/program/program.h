@@ -512,6 +512,47 @@ struct CheckpointImage {
     std::string session_key;
 };
 
+// A checkpoint image produced front to back, so the context store can write it without the image
+// ever being held whole (runtime::ContextStore::Source). Its tables are taken from the cache when it
+// is created and its payload is read from the cache as it is consumed: it must be read to its end, or
+// dropped, before the Program captures, releases or imports anything (any of those may reuse the
+// slabs it reads). A read finding one of its points gone throws std::logic_error.
+class CheckpointImageStream {
+public:
+    virtual ~CheckpointImageStream() = default;
+    // As CheckpointImage's fields.
+    std::vector<CheckpointImage::Region> regions;
+    std::vector<PrefixShortlistKey> keys;
+    std::vector<std::array<std::uint64_t, 2>> prefix_digests;
+    std::uint32_t tokens = 0;
+    std::string session_key;
+    // The image's length in bytes, known before any of the payload is read.
+    [[nodiscard]] virtual std::uint64_t size() const = 0;
+    // The next out.size() bytes of the image.
+    virtual void read(std::span<std::uint8_t> out) = 0;
+    // Host memory the stream holds while it is read (its staging buffers), not counting the image.
+    [[nodiscard]] virtual std::uint64_t buffer_bytes() const = 0;
+
+    // The whole image as a CheckpointImage, from a stream nothing has been read from yet, in
+    // `buffer` (its capacity, and the pages behind it, reused).
+    [[nodiscard]] CheckpointImage take(std::vector<std::uint8_t> buffer) {
+        CheckpointImage image;
+        image.bytes = std::move(buffer);
+        // Exactly the image, or the buffer handed in: growing a used buffer by resize alone can
+        // take twice its size, and the writer's RAM budget counts capacity.
+        image.bytes.clear();
+        image.bytes.reserve(static_cast<std::size_t>(size()));
+        image.bytes.resize(static_cast<std::size_t>(size()));
+        read(image.bytes);
+        image.regions        = std::move(regions);
+        image.keys           = std::move(keys);
+        image.prefix_digests = std::move(prefix_digests);
+        image.tokens         = tokens;
+        image.session_key    = std::move(session_key);
+        return image;
+    }
+};
+
 struct ImportedCheckpoints {
     // Host-resident restored points, in the order the image lists them (deepest first).
     std::vector<CheckpointHandle> points;
@@ -565,6 +606,15 @@ public:
                    bool consume_source                              = false,
                    std::span<const CheckpointHandle> private_points = {},
                    std::span<const CheckpointHandle> retired_points = {}) const;
+    // The transfers inspect_source would report for a checkpoint at `frontier` imported from a
+    // stored image (import_checkpoints), found from this Program's geometry before the image is
+    // read: the State image and every Main (and draft) KV page up to the frontier copied from the
+    // Host tier, as one Host run per KV table, which is what the import lays out when the Host tier
+    // has the room (a fragmented one splits it into more copies), and the partial tail page's
+    // device copy. The Engine prices a hydration's upload with it, so a checkpoint is priced on
+    // its own bytes rather than on the whole image's.
+    [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
+    stored_checkpoint_transfers(std::uint32_t frontier) const;
     [[nodiscard]] PrefixShortlistKey checkpoint_key(CheckpointHandle, std::uint32_t frontier) const;
     [[nodiscard]] runtime::ContextResourceUsage
         checkpoint_footprint(std::span<const CheckpointHandle>) const;
@@ -641,9 +691,11 @@ public:
     // transaction is in flight, or the Host tier has no free slot.
     [[nodiscard]] bool start_state_writeback();
     // `require_snapshot` makes the pause all-or-nothing for a caller that only serves the queue: it is
-    // refused, with nothing changed, where the progress could not be saved (a replaying lane, or a
-    // chunk part-way through a Vision item). A backup reservation that fails after the pause has
-    // begun can still leave a snapshot-less pause; see the yield documentation.
+    // refused, with nothing changed, where the progress could not be saved (a replaying lane, a
+    // chunk part-way through a Vision item, a snapshot whose Host copy does not fit, or a
+    // masked-draft Normalize unit with no Device pages). A backup that still fails after those
+    // checks passed is a broken invariant: the pause completes without a snapshot (the request
+    // replays, output stays correct) and the Engine counts and logs it.
     [[nodiscard]] bool start_pause(SequenceHandle sequence, bool save_snapshot,
                                    runtime::ExecutionTiming* timing = nullptr,
                                    bool require_snapshot = false);
@@ -776,6 +828,12 @@ public:
     export_checkpoints(std::span<const CheckpointHandle> points,
                        const std::optional<PreparedSessionKey>& session,
                        std::string_view binding, std::vector<std::uint8_t> buffer = {}) const;
+    // The size of the image export_checkpoints would write for the same arguments, found without
+    // copying any page or state (only the image's header is built), so a caller can refuse an image
+    // too large for its memory before any of it exists. Same requirements and errors as the export.
+    [[nodiscard]] std::uint64_t checkpoint_image_bytes(std::span<const CheckpointHandle> points,
+                                                       const std::optional<PreparedSessionKey>& session,
+                                                       std::string_view binding) const;
     // Host bytes importing `image` needs. Throws std::invalid_argument when the image was not
     // produced for this Program configuration and binding, or is damaged.
     [[nodiscard]] std::size_t checkpoint_image_host_bytes(std::span<const std::uint8_t> image,

@@ -16,7 +16,7 @@ import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, REPO_ROOT)
@@ -35,6 +35,7 @@ class State:
         self.waiting = []              # when each queued request arrived
         self.busy = False
         self.first_post: float | None = None
+        self.failing_gets = 0     # answer this many more GETs with 503
         self.seen = []            # (method, path, headers dict)
         self.posts = {"chat": 0, "messages": 0, "over": 0, "oversize": 0, "image": 0}
 
@@ -60,6 +61,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self._record()
+        with self.state.lock:
+            failing = self.state.failing_gets > 0
+            self.state.failing_gets -= failing
+        if failing:
+            return self._json(503, {"error": {"message": "gone"}})
         if self.path == "/v1/models":
             return self._json(200, {"object": "list", "data": [{"id": "fake-model"}]})
         if self.path == "/slots":
@@ -336,6 +342,24 @@ def test_a_wrong_status_for_an_expected_error_is_flagged():
                             for f in report["failures"]), f"over-long accepted: {code} {report['failures'][:1]}")
 
 
+@contextmanager
+def ends_after_samples(count):
+    """End a run's traffic at its count-th sample, not at a time: on a busy machine a sample is slow."""
+    original = soak.Soak.sample_once
+
+    def sample_once(self):
+        sample = original(self)
+        if len(self.samples) >= count:
+            self.stop.set()
+        return sample
+
+    soak.Soak.sample_once = sample_once
+    try:
+        yield
+    finally:
+        soak.Soak.sample_once = original
+
+
 def test_growing_rss_is_flagged_and_flat_rss_is_not():
     for growing, expected in ((True, 1), (False, 0)):
         server, _ = fake_server("clean")
@@ -347,8 +371,9 @@ def test_growing_rss_is_flagged_and_flat_rss_is_not():
             reading["n"] += 1
             return 1000.0 + (reading["n"] * 200.0 if growing else (reading["n"] % 2))
         try:
-            code, report, output = run_soak(server, ["--kinds", "chat", "--rss-growth-mib", "100"],
-                                            rss_reader=reader)
+            with ends_after_samples(6):
+                code, report, output = run_soak(server, ["--kinds", "chat", "--rss-growth-mib", "100"],
+                                                rss_reader=reader, minutes="1")
         finally:
             server.shutdown()
         check(report["rss"]["samples"] >= 6, f"too few rss samples: {report['rss']}")
@@ -384,15 +409,46 @@ def test_a_gone_server_is_a_usage_error_and_a_dying_one_a_finding():
             code = soak.main(["--url", f"http://127.0.0.1:{port}", "--minutes", "0.01",
                               "--out", os.path.join(tmp, "r.json")])
         check(code == 2 and "cannot reach" in sink.getvalue(), f"unreachable server: {code} {sink.getvalue()}")
-    server, _ = fake_server("clean")
-    killer = threading.Timer(0.6, lambda: None)
+    server, state = fake_server("clean")
+    over = threading.Event()
+
+    def kill_mid_run():   # once the traffic is under way, so never during the preflight
+        while state.posts["chat"] + state.posts["messages"] < 3 and not over.wait(0.01):
+            pass
+        server.shutdown()
+        server.server_close()
+    killer = threading.Thread(target=kill_mid_run, daemon=True)
+    killer.start()
     try:
-        killer = threading.Timer(0.6, lambda: (server.shutdown(), server.server_close()))
-        killer.start()
         code, report, output = run_soak(server, ["--kinds", "chat"], minutes="0.1")
     finally:
-        killer.cancel()
+        over.set()
+        killer.join()
     check(code == 1 and "the server stopped answering" in report["findings"], f"dying server: {code} {output}")
+
+
+def test_a_server_lost_as_the_run_ends_is_a_finding_and_a_blip_is_not():
+    # The sampling endpoints fail from the moment the traffic is over, so the run itself has no time left
+    # for three failed rounds. 3 failed GETs are one round (/v1/load, /metrics, /slots), then it is back.
+    original = soak.Soak.traffic
+    for failing_gets, expected in ((10**9, ["the server stopped answering"]), (3, [])):
+        server, state = fake_server("clean")
+
+        def traffic_then_failure(self, state=state, failing_gets=failing_gets):
+            original(self)
+            while not all(r.done for r in self.requests):
+                time.sleep(0.01)
+            with state.lock:
+                state.failing_gets = failing_gets
+        try:
+            soak.Soak.traffic = traffic_then_failure
+            code, report, output = run_soak(server, ["--kinds", "chat", "--max-requests", "1",
+                                                      "--sample-seconds", "0.5"], minutes="1")
+        finally:
+            soak.Soak.traffic = original
+            server.shutdown()
+        check(report["findings"] == expected and code == (1 if expected else 0),
+              f"{failing_gets} failing GETs at the end: {code} {report['findings']}\n{output}")
 
 
 def test_the_oversize_body_is_streamed_in_small_chunks():

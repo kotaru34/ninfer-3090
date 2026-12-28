@@ -46,7 +46,7 @@ and video. The RTX 3090 has not been run with it.
 - **Fast on a V100.** At 200 W, one stream with RadixArk's DFlash2 drafter beside MTP: **163.2 tok/s** on
   code and **163.1** while thinking (temperature 0.6), **253.6** on greedy maths; 105.2 on a story, 95.8 in
   Chinese and 108.5 in French. With MTP alone: 139.7 on code, 110.0 on a story. Over the five prompts, DFlash2 + MTP
-  averages 1.19x the fastest single-card figure reported for this model on a V100 32 GB (llama.cpp, 103.8 tok/s).
+  averages 1.19x the fastest single-card figure we could find for this model on a V100 32 GB on 2026-12-06 (llama.cpp, 103.8 tok/s).
   When the answer repeats text the request holds, such as returning an edited file, n-gram copies take it to
   **345.6 tok/s** (greedy).
 - **The whole 1M context.** 1,048,576 tokens on one 32 GB card, with the needle found at 251K and 840K
@@ -122,6 +122,24 @@ Sources (Unsloth's `unsloth/Qwen4-35B-A3B-GGUF`, revision `85a51187d937d87d799be
 | `mmproj-BF16.gguf` | 902,822,144 | `db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e` |
 | MTP drafter (2026-12-07 update): `Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` @ `400b9113d44de8dfb8541a690aebbeaf8f597d3b` | 38,232,743,776 | `6c05843b3969dfe5cddd363859390cbd3c945442feee71928c03a15ac539ba04` |
 
+### Optional: the n-gram table in BF16
+
+The n-gram volume holds Unsloth's Q8_0 rows of a table that is BF16 in the checkpoint. A community
+measurement on llama.cpp ([issue #771](https://github.com/ashalliants/ninfer-3090/issues/771)) found the
+Q8_0 rows change 2.48% of top-1 tokens against BF16 (KLD mean 0.0081). To serve the BF16 rows instead,
+write a second volume from a BF16 copy of the table (`BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf` in
+Unsloth's repository, 41.0 GB) and point the server at it; the model file is unchanged:
+
+```bash
+python -m tools.convert.ngram_reencode qwen4_35b_a3b_q8_0.ngram Qwen4-35B-A3B-BF16-00003-of-00003.gguf \
+  qwen4_35b_a3b_bf16.ngram
+ninfer-serve qwen4_35b_a3b_q8_0_vision.ninfer --ngram-volume qwen4_35b_a3b_bf16.ngram ...
+```
+
+The tool checks every row against the Q8_0 volume and refuses another table. The BF16 volume takes 41.0 GB
+of disk instead of 21.8 GB and 120 MiB more host RAM; no speed change was measured
+([weight conversion](https://github.com/ashalliants/ninfer-3090/blob/master/docs/weight-conversion.md#a-bf16-n-gram-volume-for-the-q8_0-artifact)).
+
 ## Running it
 
 Get [NInfer-3090](https://github.com/ashalliants/ninfer-3090) and build it for the V100 from source on
@@ -170,16 +188,23 @@ strings, and images and video as `image_url` and `video_url` parts. One request 
   156.4 against 157.2 (unchanged). The files here carry the new drafter since 2026-12-07 (see
   [Files](#files)); the launcher's MTP-alone default is now 3 drafts. The other figures on this card were measured
   with the earlier drafter.
-- **N-gram copies** (`--ngram-draft-tokens 15`, on with the drafter; `NINFER_NGRAM=off` drops them): when the
-  text being written already appears in the request, a round verifies up to 7 copied tokens instead of the
-  drafter's guess. Greedy, A B B A (2026-12-06): returning a ~1,000-token Python file with one edit 345.6 tok/s
+- **N-gram copies** (`--ngram-draft-tokens 15`, on with the drafter, and since 2026-12-16 beside MTP alone; `NINFER_NGRAM=off` drops them): when the
+  text being written already appears in the request, a round verifies up to 15 copied tokens instead of the
+  drafter's guess (7 before the 2026-12-16 build; on the router's Q5_K/Q6_K requant an edited Python file now decodes at
+  437-439 tok/s and a shell script at 532-537, against 280-297 and 330-344 with 7-token rounds). Greedy, A B B A (2026-12-06): returning a ~1,000-token Python file with one edit 345.6 tok/s
   against 293.2 (+18%), a shell script 308.9 against 239.5 (+29%); code 193.1 against 194.1 and story 111.0
-  against 110.9. Answers byte-identical with and without copies.
+  against 110.9. Answers byte-identical with and without copies. Beside MTP alone (`--spec mtp --draft-tokens 3
+  --ngram-draft-tokens 15`, Q5_K/Q6_K requant, 2026-12-16): edited Python file 494-511 tok/s and shell script 543-547
+  against 217 and 221 with MTP3 alone; code 195-197 against 201, story 121 both ways.
 - **Over 8 sampling seeds** (the same five prompts, one reply each per seed): geometric mean 121.8 against
   117.4 tok/s (+3.7%); code +19%, thinking +18%, story -6%, Chinese -9%.
 
 - **Prefill**, real text (2026-12-07): 1.55k tok/s at 24.7K tokens and 1.62k at 99K (24.7K in 15.9 s, 99K in 61.4 s,
   `NINFER_SM70_TENSOR_CORES=1` as the launcher sets); 1,269-1,342 tok/s at 285K tokens (2026-12-05); 842 tok/s at 840K, measured on an earlier build.
+  Builds whose experts all fit in VRAM prefill faster with the prompt kernels ported from
+  [volta-revival-35B](https://github.com/ddominet/volta-revival-35B) (2026-12-16, 200 W, A B B A): a Q5_K/Q6_K-expert
+  requant of this build (`tools/convert/requant_experts.py`) **4,821 tok/s** at 37.6K and 4,738 at 72.8K, against
+  2,846 and 2,700 before; Unsloth's UD-Q4_K_XL 4,840 at 7.9K. This Q8_0 build was not re-measured on the port.
 - **Follow-up turns** (2026-12-07): with one lane the next turn of a conversation continues from the state
   left on the GPU instead of restoring it from RAM. On a 144K-token agentic chat each follow-up reached its
   first token in 0.79-0.98 s, against 1.3-1.5 s with the restore (A B B A, identical replies, measured on a

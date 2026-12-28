@@ -379,6 +379,8 @@ public:
     inspect_source(const RequestBasePlan&, std::optional<CheckpointHandle>, bool = false,
                    std::span<const CheckpointHandle> = {},
                    std::span<const CheckpointHandle> = {}) const;
+    [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
+    stored_checkpoint_transfers(std::uint32_t frontier) const;
     [[nodiscard]] PrefixShortlistKey checkpoint_key(CheckpointHandle, std::uint32_t frontier) const;
     [[nodiscard]] runtime::ContextResourceUsage
         checkpoint_footprint(std::span<const CheckpointHandle>) const;
@@ -418,6 +420,10 @@ public:
                                                               PauseHostNeed* need = nullptr) const;
     [[nodiscard]] std::size_t pause_state_image_unplaced(SequenceHandle sequence) const;
     [[nodiscard]] bool pause_snapshot_fits(SequenceHandle sequence) const;
+    // Whether a snapshot pause of `lane` could reserve its masked-draft Normalize unit (the draft
+    // context appended up to the frontier before the snapshot), counting what the pause releases
+    // first. True when the lane has nothing to normalize.
+    [[nodiscard]] bool pause_normalization_fits(std::uint32_t lane) const;
     // General-budget Host bytes that allocations of whole `unit`s could take now.
     [[nodiscard]] std::size_t host_placeable_bytes(std::size_t unit) const noexcept;
     [[nodiscard]] std::size_t
@@ -452,6 +458,11 @@ public:
 
     [[nodiscard]] bool has_context_transaction() const noexcept {
         return context_transaction_.has_value();
+    }
+    // False for a model without Linear Attention layers (Muse Glimmer): it has no recurrent state,
+    // so a verify or scoring forward records nothing and an accepted prefix folds nothing.
+    [[nodiscard]] bool has_linear_attention() const noexcept {
+        return parameters.model.config().text.linear_attention_layers != 0;
     }
 
     // Model suspend (see Program::suspend_device_state).
@@ -548,6 +559,13 @@ public:
                                                      const std::optional<PreparedSessionKey>&,
                                                      std::string_view binding,
                                                      std::vector<std::uint8_t> buffer = {}) const;
+    // The size of the image export_checkpoints would write, without copying any page or state.
+    [[nodiscard]] std::uint64_t checkpoint_image_bytes(std::span<const CheckpointHandle>,
+                                                       const std::optional<PreparedSessionKey>&,
+                                                       std::string_view binding) const;
+    [[nodiscard]] CheckpointImage export_or_size(std::span<const CheckpointHandle>,
+                                                 const std::optional<PreparedSessionKey>&, std::string_view binding,
+                                                 std::vector<std::uint8_t> buffer, std::uint64_t* size_only) const;
     [[nodiscard]] std::size_t checkpoint_image_host_bytes(std::span<const std::uint8_t>,
                                                           std::string_view binding) const;
     [[nodiscard]] std::optional<ImportedCheckpoints>
@@ -913,6 +931,8 @@ public:
     // Captured transfers and external events reference the buffers and events declared above.
     // Families are destroyed first, including when startup throws.
     DecodeGraphFamily ordinary_graphs;
+    DecodeGraphFamily lookup_graphs;
+    std::int32_t lookup_count = 0;
     // The ordinary rounds with an adapted row (ExecutionCore::lora_round); empty without adapters.
     DecodeGraphFamily ordinary_lora_graphs;
     std::vector<SpeculativeRoundFamily> round_families;

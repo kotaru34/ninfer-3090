@@ -539,8 +539,13 @@ struct Frontend {
     }
     template <class... Options>
     [[nodiscard]] OutputSession make_output_session(const PreparedPrompt&, const Options&...) const {
+        if (on_output_session) { on_output_session(); }
         return {};
     }
+
+    // Runs on the submitting thread while submit() prepares a request it has already reserved
+    // (counted in outstanding_, not yet queued), so a test can hold a request in that window.
+    std::function<void()> on_output_session;
 };
 
 // ---- the simulation --------------------------------------------------------------------------
@@ -609,6 +614,8 @@ public:
     }
     // Set by a test: export_checkpoints throws, as a Program that cannot copy a point out would.
     std::atomic<bool> export_throws{false};
+    // Set by a test: how long export_checkpoints holds the worker, as copying a deep session does.
+    std::atomic<int> export_delay_ms{0};
     // Lossy prefill: the kept share of U a selection reports (1: keeps everything, so skipped),
     // whether enable_lossy takes anything at all, and the scout's cost share.
     void set_lossy_keep(double keep) noexcept { lossy_keep_ = keep; }
@@ -751,6 +758,11 @@ public:
         return snapshot_fits_.load(std::memory_order_acquire);
     }
     void set_snapshot_fits(bool fits) noexcept { snapshot_fits_.store(fits, std::memory_order_release); }
+    // Stands for a broken Program promise (#358): a pause accepted with a snapshot completes
+    // without it, as the real Program's does when its backup fails after the fit checks passed.
+    void set_pause_loses_snapshot(bool lose) noexcept {
+        pause_loses_snapshot_.store(lose, std::memory_order_release);
+    }
     [[nodiscard]] std::size_t release_redundant_host(std::span<const CheckpointHandle>,
                                                      std::optional<SequenceHandle> pending_backup = std::nullopt) {
         redundant_releases_.fetch_add(1, std::memory_order_acq_rel);
@@ -784,7 +796,8 @@ public:
     [[nodiscard]] std::size_t host_occupied() const noexcept {
         std::size_t bytes = redundant_host_bytes_.load(std::memory_order_acquire) +
                             reserved_host_bytes_.load(std::memory_order_acquire) +
-                            endpoint_reserved_bytes_.load(std::memory_order_acquire);
+                            endpoint_reserved_bytes_.load(std::memory_order_acquire) +
+                            held_host_bytes.load(std::memory_order_acquire);
         for (const auto& shared : shared_) {
             if (!shared.released) { bytes += shared.host_bytes; }
         }
@@ -932,6 +945,11 @@ public:
         if (state_slots_ != 0 && state_slots_used() >= state_slots_) {
             return {.reserved = false, .shortage = {.state_slots = 1}};
         }
+        if (lose_at_bind.load(std::memory_order_acquire) && source.checkpoint && source.checkpoint->index >= kSharedBase &&
+            source.checkpoint->index - kSharedBase < shared_.size()) {
+            lost_shared.store(source.checkpoint->index - kSharedBase + 1, std::memory_order_release);
+            return {.reserved = false, .source_valid = false};
+        }
         Transaction tx;
         tx.kind = ContextOperationKind::Bind;
         tx.lane = lane.value;
@@ -966,7 +984,7 @@ public:
         Transaction tx;
         tx.kind     = ContextOperationKind::Pause;
         tx.lane     = sequence.lane;
-        tx.snapshot = save_snapshot;
+        tx.snapshot = save_snapshot && !pause_loses_snapshot_.load(std::memory_order_acquire);
         transaction_ = tx;
         record({Event::Kind::PauseStart, sequence.lane, lanes_[sequence.lane].plan, 0, 0,
                 lanes_[sequence.lane].cursor, save_snapshot});
@@ -1364,6 +1382,9 @@ public:
                                                      std::string_view,
                                                      std::vector<std::uint8_t> buffer = {}) const {
         exports_.fetch_add(1, std::memory_order_relaxed);
+        if (const auto delay = export_delay_ms.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        }
         if (export_throws.load(std::memory_order_acquire)) {
             throw std::runtime_error("the fake export failed");
         }
@@ -1377,6 +1398,57 @@ public:
         if (shared != nullptr) { return shared_image_of(shared->group, shared->frontier, std::move(buffer)); }
         return image_of(restored->group, restored->frontier, std::move(buffer));
     }
+    // Program::checkpoint_image_bytes: the size of the image export_checkpoints would write, not
+    // counted as an export.
+    [[nodiscard]] std::uint64_t checkpoint_image_bytes(std::span<const CheckpointHandle> points,
+                                                       const std::optional<CacheSessionKey>&, std::string_view) const {
+        sizings_.fetch_add(1, std::memory_order_relaxed);
+        const auto* restored = points.empty() ? nullptr : restored_point(points.front());
+        const auto* shared   = points.empty() ? nullptr : shared_prefix(points.front());
+        if (shared != nullptr) { return shared_image_of(shared->group, shared->frontier).bytes.size(); }
+        if (restored != nullptr) { return image_of(restored->group, restored->frontier).bytes.size(); }
+        return 0;
+    }
+    [[nodiscard]] std::size_t sizings() const noexcept { return sizings_.load(std::memory_order_relaxed); }
+    // Program::stream_checkpoints: off unless a test sets `streams`, so the Engine copies images
+    // out as before. The stream hands out export_checkpoints' image piece by piece and records the
+    // largest piece it was asked for.
+    class Stream {
+    public:
+        explicit Stream(CheckpointImage image)
+            : regions(image.regions), keys(image.keys), prefix_digests(image.prefix_digests),
+              tokens(image.tokens), image_(std::move(image)) {}
+        std::vector<CheckpointImage::Region> regions;
+        std::vector<Key> keys;
+        std::vector<std::array<std::uint64_t, 2>> prefix_digests;
+        std::uint32_t tokens = 0;
+        [[nodiscard]] std::uint64_t size() const { return image_.bytes.size(); }
+        [[nodiscard]] std::uint64_t buffer_bytes() const { return 0; }
+        void read(std::span<std::uint8_t> out) {
+            if (out.size() > image_.bytes.size() - at_) { throw std::logic_error("fake stream read past its end"); }
+            std::memcpy(out.data(), image_.bytes.data() + at_, out.size());
+            at_ += out.size();
+            largest_read = std::max<std::size_t>(largest_read, out.size());
+        }
+        [[nodiscard]] CheckpointImage take(std::vector<std::uint8_t>) { return std::move(image_); }
+        std::size_t largest_read = 0;
+
+    private:
+        CheckpointImage image_;
+        std::size_t at_ = 0;
+    };
+    std::atomic<bool> streams{false};
+    [[nodiscard]] std::unique_ptr<Stream> stream_checkpoints(std::span<const CheckpointHandle> points,
+                                                             const std::optional<CacheSessionKey>& session,
+                                                             std::string_view binding) const {
+        if (!streams.load(std::memory_order_acquire)) { return nullptr; }
+        auto image = export_checkpoints(points, session, binding);
+        if (image.bytes.empty()) { throw std::invalid_argument("the fake has no image of these points"); }
+        streamed_.fetch_add(1, std::memory_order_relaxed);
+        return std::make_unique<Stream>(std::move(image));
+    }
+    [[nodiscard]] std::size_t streamed() const noexcept { return streamed_.load(std::memory_order_relaxed); }
+
     // The data address of the buffer each export was given (nullptr: none).
     [[nodiscard]] std::vector<const std::uint8_t*> export_buffers() const {
         std::lock_guard lock(log_mutex_);
@@ -1417,8 +1489,15 @@ public:
     }
     [[nodiscard]] std::size_t checkpoint_image_host_bytes(std::span<const std::uint8_t>,
                                                           std::string_view) const {
-        return 0;
+        images_measured.fetch_add(1, std::memory_order_acq_rel);
+        return image_host_bytes.load(std::memory_order_acquire);
     }
+    // Set by a test: what importing an image takes of the Host tier, and what other requests hold
+    // of it that no reclaim may take.
+    std::atomic<std::size_t> image_host_bytes{0};
+    std::atomic<std::size_t> held_host_bytes{0};
+    mutable std::atomic<int> images_measured{0}; // checkpoint_image_host_bytes calls
+    [[nodiscard]] int imports() const noexcept { return imports_.load(std::memory_order_acquire); }
     // Rebuilds an image_of() image as one restored continuation point.
     [[nodiscard]] std::optional<ImportedCheckpoints>
     import_checkpoints(std::span<const std::uint8_t> image, std::string_view) {
@@ -1440,10 +1519,26 @@ public:
         std::memcpy(&point.frontier, image.data() + 16, sizeof point.frontier);
         const CheckpointHandle handle{kRestoredBase + static_cast<std::uint32_t>(restored_.size()), 1};
         restored_.push_back(point);
+        imported_frontier = point.frontier;
+        imports_.fetch_add(1, std::memory_order_acq_rel);
         return ImportedCheckpoints{.points = {handle}, .session = std::nullopt};
     }
+    // Set by a test: the first this many shared prefixes are gone, as when another request took
+    // their room.
+    std::atomic<std::uint32_t> lost_shared{0};
+    // Set by a test: a shared prefix is lost the moment a request binds to it.
+    std::atomic<bool> lose_at_bind{false};
+    // The frontier of the continuation imported last.
+    std::atomic<std::uint32_t> imported_frontier{0};
     // Set by a test: import_checkpoints throws, as a failure the Engine did not foresee would.
     std::atomic<bool> import_throws{false};
+    // What binding a checkpoint at a frontier imported from a stored image would copy, as a test
+    // sets it before any request (default: nothing). The Engine prices a hydration's upload with it.
+    std::function<std::vector<ContextTransferRequirement>(std::uint32_t)> stored_transfers;
+    [[nodiscard]] std::vector<ContextTransferRequirement>
+    stored_checkpoint_transfers(std::uint32_t frontier) const {
+        return stored_transfers ? stored_transfers(frontier) : std::vector<ContextTransferRequirement>{};
+    }
 
 private:
     static constexpr std::uint32_t kSharedBase = 1'000'000;
@@ -1520,6 +1615,7 @@ private:
     [[nodiscard]] const SharedPrefix* shared_prefix(CheckpointHandle handle) const noexcept {
         if (handle.generation != 1 || handle.index < kSharedBase ||
             handle.index - kSharedBase >= shared_.size() ||
+            handle.index - kSharedBase < lost_shared.load(std::memory_order_acquire) ||
             shared_[handle.index - kSharedBase].released) {
             return nullptr;
         }
@@ -1614,10 +1710,12 @@ private:
     std::optional<Transaction> transaction_;
     std::uint64_t epoch_ = 0;
     std::atomic<bool> snapshot_fits_{true};
+    std::atomic<bool> pause_loses_snapshot_{false};
     std::uint32_t next_snapshot_ = 1;
     std::set<std::uint32_t> snapshots_;
     // A deque, like restored_: a capture or an import adds a point while others are being read.
     std::deque<SharedPrefix> shared_;
+    std::atomic<int> imports_{0};
     std::atomic<std::size_t> capture_host_bytes_{0};
     std::atomic<std::size_t> host_capacity_{std::size_t{1} << 40};
     std::atomic<std::size_t> redundant_host_bytes_{0};
@@ -1632,6 +1730,8 @@ private:
     // A deque: a restore adds a point while the worker may be reading the others.
     std::deque<RestoredPoint> restored_;
     mutable std::atomic<std::size_t> exports_{0};
+    mutable std::atomic<std::size_t> streamed_{0};
+    mutable std::atomic<std::size_t> sizings_{0};
     mutable std::vector<const std::uint8_t*> export_buffers_;
     std::optional<std::uint32_t> scout_lane_;
     double lossy_keep_                   = 0.2;
@@ -1684,6 +1784,23 @@ struct Instance {
     explicit Instance(std::uint32_t prefill_chunk, Cost cost = {})
         : program(std::make_unique<fake::Program>(prefill_chunk, cost)) {}
     void install_external_checkpoints() noexcept {}
+
+    // Model suspend (EngineOptions::suspend), so the Engine's residency logic runs here. Nothing
+    // is released or copied: the snapshots the Engine passes (Pageable, no reservation) are never
+    // touched, so no CUDA call is made. A suspend or resume only counts itself.
+    [[nodiscard]] bool suspendable() const noexcept { return true; }
+    [[nodiscard]] std::uint64_t releasable_device_bytes() const noexcept { return 0; }
+    [[nodiscard]] std::uint64_t weight_host_copy_bytes() const noexcept { return 0; }
+    ResidencyTransition suspend(Device&, DeviceSnapshot&, DeviceSnapshot*) {
+        suspends.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
+    ResidencyTransition resume(Device&, DeviceSnapshot&, DeviceSnapshot*) {
+        resumes.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
+    std::atomic<std::uint32_t> suspends{0};
+    std::atomic<std::uint32_t> resumes{0};
 };
 
 } // namespace ninfer::runtime::fake

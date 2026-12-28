@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include <new>
 #include <string>
 #include <stdexcept>
@@ -81,15 +82,19 @@ void translate_slab_copies(std::span<const SlabCopy> copies, std::size_t slab_by
 HostTier::HostTier(std::uint32_t slabs, std::size_t slab_bytes, std::size_t descriptors)
     : slabs_(slabs), slab_bytes_(slab_bytes) {
     const std::size_t bytes = static_cast<std::size_t>(slabs) * slab_bytes;
-    if (cudaHostAlloc(&memory_, bytes, kMappedPinned) != cudaSuccess) {
+    const char* registered = std::getenv("NINFER_TETHYS_REGISTERED_HOST");
+    if (registered && std::string_view(registered) == "1") {
+        registered_memory_ = std::make_unique<RegisteredHostBuffer>(bytes);
+        memory_ = registered_memory_->data();
+    } else if (cudaHostAlloc(&memory_, bytes, kMappedPinned) != cudaSuccess) {
         (void)cudaGetLastError();
         memory_ = nullptr;
         throw std::runtime_error("cudaHostAlloc of " + std::to_string(bytes >> 20) + " MiB failed");
     }
-    void* mapped = nullptr;
-    if (cudaHostGetDevicePointer(&mapped, memory_, 0) != cudaSuccess || mapped != memory_) {
+    if (cudaHostGetDevicePointer(&mapped_memory_, memory_, 0) != cudaSuccess ||
+        (!registered_memory_ && mapped_memory_ != memory_)) {
         (void)cudaGetLastError();
-        cudaFreeHost(memory_);
+        if (!registered_memory_) { cudaFreeHost(memory_); }
         memory_ = nullptr;
         throw std::runtime_error("pinned host memory is not identity-mapped on this device");
     }
@@ -102,7 +107,7 @@ HostTier::HostTier(std::uint32_t slabs, std::size_t slab_bytes, std::size_t desc
             if (d.done != nullptr) { cudaEventDestroy(d.done); }
             if (d.p != nullptr) { cudaFreeHost(d.p); }
         }
-        cudaFreeHost(memory_);
+        if (!registered_memory_) { cudaFreeHost(memory_); }
         memory_ = nullptr;
         throw;
     }
@@ -135,7 +140,7 @@ HostTier::~HostTier() {
         if (d.done != nullptr) { cudaEventDestroy(d.done); }
         if (d.p != nullptr) { cudaFreeHost(d.p); }
     }
-    if (memory_ != nullptr) { cudaFreeHost(memory_); }
+    if (memory_ != nullptr && !registered_memory_) { cudaFreeHost(memory_); }
 }
 
 void HostTier::wait_all() const {
@@ -206,7 +211,7 @@ void HostTier::launch(std::span<const SlabCopy> copies, bool to_tier, Descriptor
             throw std::logic_error("context cache: a copy runs outside the Host tier");
         }
     }
-    const std::pair<std::byte*, std::size_t> layout{static_cast<std::byte*>(memory_), slab_bytes_};
+    const std::pair<std::byte*, std::size_t> layout{static_cast<std::byte*>(mapped_memory_), slab_bytes_};
     translate_slab_copies(copies, slab_bytes_, to_tier, &contiguous_address, &layout, gather);
     split_gather_copies(gather, kGatherPiece);
     if (gather.empty()) { return; }

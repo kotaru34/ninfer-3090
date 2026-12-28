@@ -11,6 +11,7 @@
 #include "core/gdn_replay_records.h"
 #include "core/layout.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
+#include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "ninfer/types.h"
 
@@ -266,7 +267,7 @@ void check_mtp_batch_windows() {
 // beside it only when a width runs plain rounds.
 void check_mtp_frame_views() {
     constexpr std::uint32_t kBatch = 8;
-    constexpr std::uint32_t kWide  = 3;
+    constexpr std::uint32_t kWide  = 15;
     const auto build = [&](bool plain) {
         auto builder = std::make_unique<ninfer::LayoutBuilder>();
         auto layout  = qwen::begin_round_state_layout(
@@ -288,9 +289,24 @@ void check_mtp_frame_views() {
            "an MTP Program that always drafts allocates no ordinary frame");
 
     const qwen::MtpDecodeState& frame = *round.mtp_decode;
-    const auto native                 = frame.narrowed(kWide);
+    for (const int proposal : {1, 3}) {
+        const int steps  = proposal == 1 ? 1 : proposal - 1;
+        const auto mixed = frame.verification_view(kWide, proposal);
+        expect(same_shape(mixed.current_drafts, {kWide, kBatch}) &&
+                   same_shape(mixed.verify_ids, {kWide + 1, kBatch}) &&
+                   same_shape(mixed.alignment_ids, {kWide + 1, kBatch}) &&
+                   same_shape(mixed.target_logits, {96, kWide + 1, kBatch}) &&
+                   same_shape(mixed.next_drafts, {kBatch, proposal}) &&
+                   same_shape(mixed.ar_positions, {kBatch, steps}) &&
+                   same_shape(mixed.ar_rope_positions, {kBatch, steps}) &&
+                   same_shape(mixed.ar_valid_columns, {kBatch, steps}) &&
+                   mixed.next_drafts.data == frame.next_drafts.data &&
+                   mixed.target_logits.data == frame.target_logits.data,
+               "mixed MTP keeps the wide verification frame and narrows only the proposal");
+    }
+    const auto native = frame.narrowed(kWide);
     expect(native.verify_ids.data == frame.verify_ids.data &&
-               same_shape(native.verify_ids, {4, kBatch}),
+               same_shape(native.verify_ids, {kWide + 1, kBatch}),
            "an MTP round at the allocated width views the frame unchanged");
     const auto narrow = frame.narrowed(1);
     for (const auto& [view, base, name] :
@@ -362,11 +378,23 @@ void check_replay_record_views() {
     }
 }
 
+void check_lookup_stage_columns() {
+    qwen::detail::SequencePlanImpl plan;
+    plan.capacity = 8192;
+    plan.prefill_chunk = 1;
+    expect(stage_boundary_columns(plan) == 1, "plain decode needs one column");
+    plan.ngram_draft_tokens = 7;
+    expect(stage_boundary_columns(plan) == 8, "a pipeline link must fit the entire lookup round");
+    plan.prefill_chunk = 256;
+    expect(stage_boundary_columns(plan) == 256, "wider prefill still determines the stage capacity");
+}
+
 } // namespace
 
 int main() {
     try {
         check_round_shapes();
+        check_lookup_stage_columns();
         check_dflash_frame_views();
         check_mtp_batch_windows();
         check_mtp_frame_views();

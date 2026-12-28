@@ -589,6 +589,115 @@ void ContextStore::write_published_locked(const std::string& id,
     }
 }
 
+fs::path ContextStore::retirements_path(const std::string& id) const {
+    return options_.directory / "manifests" / (id + ".retire");
+}
+
+std::vector<ContextStore::Retirement> ContextStore::read_retirements_locked(const std::string& id) {
+    std::vector<Retirement> retirements;
+    std::error_code error;
+    // None written: the usual case.
+    if (!fs::exists(retirements_path(id), error) && !error) { return retirements; }
+    std::vector<std::uint8_t> bytes;
+    try {
+        bytes = read_whole_file(retirements_path(id));
+    } catch (const std::exception&) {
+        ++stats_.corrupt_retirements;
+        remove_quietly(retirements_path(id));
+        return retirements;
+    }
+    std::istringstream lines(std::string(bytes.begin(), bytes.end()));
+    std::string line;
+    bool intact = !bytes.empty() && bytes.back() == '\n';
+    while (intact && std::getline(lines, line)) {
+        std::istringstream fields(line);
+        Retirement retirement;
+        std::string rest;
+        if (!(fields >> retirement.id >> retirement.created_ms) || (fields >> rest) ||
+            !valid_id(retirement.id)) {
+            intact = false;
+            break;
+        }
+        retirements.push_back(std::move(retirement));
+    }
+    if (!intact) {
+        // Written atomically, so this is damage, not a write cut short: owe nothing rather than
+        // retire a version the record may not name.
+        ++stats_.corrupt_retirements;
+        remove_quietly(retirements_path(id));
+        retirements.clear();
+    }
+    return retirements;
+}
+
+bool ContextStore::write_retirements_locked(const std::string& id,
+                                            const std::vector<Retirement>& retirements) const {
+    if (retirements.empty()) {
+        remove_quietly(retirements_path(id));
+        return true;
+    }
+    std::string text;
+    for (const Retirement& retirement : retirements) {
+        text += retirement.id + " " + std::to_string(retirement.created_ms) + "\n";
+    }
+    try {
+        write_atomically(retirements_path(id),
+                         std::span<const std::uint8_t>(
+                             reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+    } catch (const std::exception&) {
+        return false;
+    }
+    return true;
+}
+
+void ContextStore::acquire_retirements_locked(const std::vector<Retirement>& retirements) {
+    for (const Retirement& retirement : retirements) { ++retiring_[{retirement.id, retirement.created_ms}]; }
+}
+
+void ContextStore::release_retirements_locked(const std::vector<Retirement>& retirements) {
+    for (const Retirement& retirement : retirements) {
+        const auto found = retiring_.find({retirement.id, retirement.created_ms});
+        if (found == retiring_.end()) { continue; }
+        if (--found->second == 0) {
+            retiring_.erase(found);
+            // The marker a declined registration left goes too, so the next refresh tries it again.
+            remote_failed_.erase(retirement.id);
+        }
+    }
+}
+
+void ContextStore::set_owed_locked(Entry& entry, std::vector<Retirement> owed) {
+    {
+        std::scoped_lock remote_lock(remote_mutex_);
+        acquire_retirements_locked(owed);
+        release_retirements_locked(entry.owed);
+    }
+    entry.owed = std::move(owed);
+    std::vector<std::string> stale;
+    for (const Retirement& retirement : entry.owed) {
+        const auto held = entries_.find(retirement.id);
+        if (held != entries_.end() && &held->second != &entry &&
+            held->second.info.created_ms == retirement.created_ms) {
+            stale.push_back(retirement.id);
+        }
+    }
+    for (const std::string& id : stale) { remove_entry_locked(id, false); }
+}
+
+void ContextStore::settle_upload_locked(RemoteTask& task) {
+    release_retirements_locked(task.retire);
+    task.retire.clear();
+}
+
+void ContextStore::merge_retirements(std::vector<Retirement>& to, const std::vector<Retirement>& from) {
+    for (const Retirement& retirement : from) {
+        const bool held = std::any_of(to.begin(), to.end(), [&](const Retirement& other) {
+            return other.id == retirement.id && other.created_ms == retirement.created_ms;
+        });
+        if (!held) { to.push_back(retirement); }
+    }
+}
+
 std::span<const std::uint8_t> ContextStore::manifest_checksum(std::span<const std::uint8_t> manifest) {
     return manifest.last(std::min(manifest.size(), sizeof(std::uint64_t)));
 }
@@ -761,6 +870,7 @@ void ContextStore::unpin_chunks_locked(const std::vector<ChunkRef>& chunks) {
 void ContextStore::remove_entry_locked(const std::string& id, bool corrupt) {
     const auto found = entries_.find(id);
     if (found != entries_.end()) {
+        set_owed_locked(found->second, {}); // its record goes below
         release_references(found->second);
         manifest_total_bytes_ -= found->second.manifest_bytes;
         entries_.erase(found);
@@ -771,6 +881,7 @@ void ContextStore::remove_entry_locked(const std::string& id, bool corrupt) {
     remove_quietly(used_path(id));
     remove_quietly(published_path(id));
     remove_quietly(peer_origin_path(id));
+    remove_quietly(retirements_path(id));
 }
 
 void ContextStore::quarantine_peers_locked(Entry& entry, const std::vector<ChunkRef>* damaged) {
@@ -923,8 +1034,13 @@ void ContextStore::scan() {
     for (const auto& item : fs::directory_iterator(options_.directory / "tmp", error)) {
         remove_quietly(item.path());
     }
+    std::vector<std::string> owing; // ids with a .retire record
     for (const auto& item : fs::directory_iterator(options_.directory / "manifests", error)) {
         const fs::path& path = item.path();
+        if (path.extension() == ".retire") {
+            owing.push_back(path.stem().string());
+            continue;
+        }
         if (path.extension() == ".peer") {
             // An origin marker whose manifest is gone (a failed import) belongs to no image.
             std::error_code ignored;
@@ -1039,6 +1155,23 @@ void ContextStore::scan() {
     }
     stats_.corrupt_startup += broken.size();
     for (const std::string& id : broken) { remove_entry_locked(id, true); }
+    // Retirements an image still owes from before the restart: its upload (upload_unpublished, or
+    // its next write) retires them. Until then a refresh must not register them again, as after
+    // the put that superseded them. A record whose image is gone, or was published (it owes
+    // nothing), is stale. Without a remote the records are kept for a later run with one.
+    for (const std::string& id : owing) {
+        const auto found = entries_.find(id);
+        if (found == entries_.end()) {
+            remove_quietly(retirements_path(id));
+            continue;
+        }
+        if (!options_.remote) { continue; }
+        if (found->second.published) {
+            remove_quietly(retirements_path(id));
+            continue;
+        }
+        set_owed_locked(found->second, read_retirements_locked(id));
+    }
 }
 
 bool ContextStore::entry_local_locked(const Entry& entry) const {
@@ -1232,8 +1365,9 @@ bool ContextStore::drop_queued_upload_locked(const std::string* protect) {
                 continue;
             }
             // As when the queue is full: the image is uploaded again by its next write.
+            // What it owed stays owed by the image's record, if the image is still here.
             unused = std::move(it->chunks);
-            release_retirements_locked(it->retire);
+            settle_upload_locked(*it);
             remote_queue_.erase(it);
             ++stats_.remote_uploads_dropped;
             break;
@@ -1250,8 +1384,36 @@ void ContextStore::maintain() {
     maintain_locked(nullptr);
 }
 
+namespace {
+
+// A whole image in memory, handed out front to back.
+class SpanSource final : public ContextStore::Source {
+public:
+    explicit SpanSource(std::span<const std::uint8_t> image) : image_(image) {}
+    [[nodiscard]] std::uint64_t size() const override { return image_.size(); }
+    [[nodiscard]] std::span<const std::uint8_t> next(std::size_t count) override {
+        if (count > image_.size() - at_) { throw std::logic_error("context store image read past its end"); }
+        const auto bytes = image_.subspan(at_, count);
+        at_ += count;
+        return bytes;
+    }
+    void rewind() override { at_ = 0; }
+
+private:
+    std::span<const std::uint8_t> image_;
+    std::size_t at_ = 0;
+};
+
+} // namespace
+
 ContextStore::PutResult ContextStore::put(const Description& description,
                                           std::span<const std::uint8_t> image,
+                                          std::span<const Region> regions) {
+    SpanSource source(image);
+    return put(description, source, regions);
+}
+
+ContextStore::PutResult ContextStore::put(const Description& description, Source& image,
                                           std::span<const Region> regions) {
     if (!valid_id(description.id)) { throw std::invalid_argument("context store id is invalid"); }
     if (description.session_key.size() > 256 || (description.shared && !description.session_key.empty())) {
@@ -1260,10 +1422,11 @@ ContextStore::PutResult ContextStore::put(const Description& description,
     if (description.checkpoints.size() > kMaximumCheckpoints) {
         throw std::invalid_argument("too many checkpoint keys");
     }
+    const std::uint64_t image_size = image.size();
     std::uint64_t cursor = 0;
     for (const Region& region : regions) {
         if (region.length == 0 || region.offset < cursor ||
-            region.offset > image.size() || region.length > image.size() - region.offset) {
+            region.offset > image_size || region.length > image_size - region.offset) {
             throw std::invalid_argument("context store regions must be ordered and inside the image");
         }
         cursor = region.offset + region.length;
@@ -1271,7 +1434,7 @@ ContextStore::PutResult ContextStore::put(const Description& description,
 
     std::scoped_lock io(io_mutex_);
     PutResult result;
-    result.image_bytes = image.size();
+    result.image_bytes = image_size;
     std::uint64_t evictions_before = 0; // including those that made room on the volume
     {
         std::scoped_lock lock(mutex_);
@@ -1283,89 +1446,104 @@ ContextStore::PutResult ContextStore::put(const Description& description,
     // Chunks the index knew but the directory lacked, now written, with their size on disk.
     std::vector<std::pair<std::string, std::uint64_t>> refilled;
     std::uint64_t stored_written = 0;
-    std::unordered_set<std::string> seen_in_put;
-    // The chunks the directory lacks, written once the volume is known to have room for them.
-    struct NewChunk {
-        ChunkRef chunk;
-        std::span<const std::uint8_t> bytes;
+    // The image's chunks in order (all_chunks), and which of them this put writes: those the
+    // directory lacks, once each.
+    struct Planned {
+        bool write = false;
         bool known = false; // the index names it (an image registered from the bucket)
     };
-    std::vector<NewChunk> new_chunks;
+    std::vector<Planned> planned;
     std::vector<ChunkRef> reused;
     // Chunks this put reuses, pinned while room is made, so no eviction removes them.
     std::vector<ChunkRef> pinned;
+    Writer manifest;
+    const std::int64_t now = now_ms();
+    const auto undo = [&] {
+        for (const fs::path& path : written) { remove_quietly(path); }
+        std::scoped_lock lock(mutex_);
+        unpin_chunks_locked(pinned);
+    };
     try {
-        // Records `bytes` as one chunk of `segment`, to be written only when the directory lacks it.
-        const auto add_chunk = [&](Segment& segment, std::span<const std::uint8_t> bytes) {
+        std::uint64_t consumed = 0;
+        const auto take = [&](std::uint64_t count) {
+            const auto bytes = image.next(static_cast<std::size_t>(count));
+            if (bytes.size() != count) { throw std::logic_error("context store image source returned a short read"); }
+            consumed += count;
+            return bytes;
+        };
+        // Reads the image once, front to back, handing each chunk to `chunk(segment, bytes)`; the
+        // bytes between regions (the image's header: its token ledger and identity, several MB
+        // for a deep context) change a little at many places each turn, as every per-token table
+        // in it grows. Beyond a small size they are cut where their content says (not at fixed
+        // offsets), so an unchanged stretch keeps its chunks however much the tables before it
+        // grew, and the manifest itself stays small. `segments` is built on the first pass only.
+        const auto read_image = [&](bool first, const auto& chunk) {
+            consumed = 0;
+            std::uint64_t position = 0;
+            const auto between = [&](std::uint64_t begin, std::uint64_t end) {
+                if (end <= begin) { return; }
+                Segment segment;
+                segment.length = end - begin;
+                const std::span<const std::uint8_t> bytes = take(end - begin);
+                if (bytes.size() < kContentChunkMinimumSegment) {
+                    segment.inline_bytes.assign(bytes.begin(), bytes.end());
+                } else {
+                    segment.chunked = true;
+                    for (std::size_t done = 0; done < bytes.size();) {
+                        const std::size_t size = content_defined_cut(bytes.subspan(done));
+                        chunk(segment, bytes.subspan(done, size));
+                        done += size;
+                    }
+                }
+                if (first) { segments.push_back(std::move(segment)); }
+            };
+            for (const Region& region : regions) {
+                between(position, region.offset);
+                Segment segment;
+                segment.chunked = true;
+                segment.length  = region.length;
+                for (std::uint64_t done = 0; done < region.length; done += options_.chunk_bytes) {
+                    chunk(segment, take(std::min(options_.chunk_bytes, region.length - done)));
+                }
+                if (first) { segments.push_back(std::move(segment)); }
+                position = region.offset + region.length;
+            }
+            between(position, image_size);
+            if (consumed != image_size) { throw std::logic_error("context store image was not read to its end"); }
+        };
+
+        // First pass: name every chunk and learn which the directory lacks.
+        std::unordered_set<std::string> seen_in_put;
+        read_image(true, [&](Segment& segment, std::span<const std::uint8_t> bytes) {
             ChunkRef chunk{.hash = hash(bytes), .length = static_cast<std::uint32_t>(bytes.size())};
             const std::string key = hex_key(chunk.hash);
-            bool present;
-            bool known;
+            Planned plan;
+            bool present = false;
             {
                 std::scoped_lock lock(mutex_);
                 const auto found = chunks_.find(key);
-                known            = found != chunks_.end();
+                plan.known       = found != chunks_.end();
                 // An image registered from the bucket names chunks the directory does not hold.
-                present = known && found->second.present;
+                present = plan.known && found->second.present;
             }
-            if (!present && seen_in_put.find(key) == seen_in_put.end()) {
-                new_chunks.push_back({chunk, bytes, known});
+            if (!present && seen_in_put.insert(key).second) {
+                plan.write = true;
                 result.chunk_bytes_written += bytes.size();
             } else {
                 if (present) { reused.push_back(chunk); }
                 result.chunk_bytes_reused += bytes.size();
             }
-            seen_in_put.insert(key);
             segment.chunks.push_back(chunk);
             all_chunks.push_back(chunk);
-        };
-        // The bytes between regions (the image's header: its token ledger and identity, several
-        // MB for a deep context) change a little at many places each turn, as every per-token table
-        // in it grows. Beyond a small size they are cut where their content says (not at fixed
-        // offsets), so an unchanged stretch keeps its chunks however much the tables before it
-        // grew, and the manifest itself stays small.
-        const auto add_between = [&](std::uint64_t begin, std::uint64_t end) {
-            if (end <= begin) { return; }
-            Segment segment;
-            segment.length = end - begin;
-            const std::span<const std::uint8_t> bytes =
-                image.subspan(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin));
-            if (bytes.size() < kContentChunkMinimumSegment) {
-                segment.inline_bytes.assign(bytes.begin(), bytes.end());
-            } else {
-                segment.chunked = true;
-                for (std::size_t done = 0; done < bytes.size();) {
-                    const std::size_t size = content_defined_cut(bytes.subspan(done));
-                    add_chunk(segment, bytes.subspan(done, size));
-                    done += size;
-                }
-            }
-            segments.push_back(std::move(segment));
-        };
-        std::uint64_t position = 0;
-        for (const Region& region : regions) {
-            add_between(position, region.offset);
-            Segment segment;
-            segment.chunked = true;
-            segment.length  = region.length;
-            for (std::uint64_t done = 0; done < region.length; done += options_.chunk_bytes) {
-                const std::uint64_t size = std::min(options_.chunk_bytes, region.length - done);
-                add_chunk(segment, image.subspan(static_cast<std::size_t>(region.offset + done),
-                                                 static_cast<std::size_t>(size)));
-            }
-            segments.push_back(std::move(segment));
-            position = region.offset + region.length;
-        }
-        add_between(position, image.size());
+            planned.push_back(plan);
+        });
 
-        Writer manifest;
-        const std::int64_t now = now_ms();
         manifest.bytes(kManifestMagic, sizeof(kManifestMagic));
         manifest.pod(description.session_key.empty() ? std::uint32_t{2} : kManifestVersion);
         manifest.string(description.id);
         manifest.string(description.binding);
         manifest.pod<std::uint32_t>(description.tokens);
-        manifest.pod<std::uint64_t>(image.size());
+        manifest.pod<std::uint64_t>(image_size);
         manifest.pod<std::int64_t>(now);
         manifest.pod<std::uint8_t>(description.shared ? 1 : 0);
         if (!description.session_key.empty()) { manifest.string(description.session_key); }
@@ -1400,23 +1578,54 @@ ContextStore::PutResult ContextStore::put(const Description& description,
             // directory checks or writes (see VolumeLock).
             const VolumeLock volume(volume_lock_path_);
             // Raw bytes: a compressed chunk only takes less.
-            std::uint64_t to_write = manifest.out.size();
-            for (const NewChunk& chunk : new_chunks) { to_write += chunk.bytes.size(); }
-            make_room_on_volume_locked(description.id, to_write, reused, pinned);
-            for (const NewChunk& chunk : new_chunks) {
-                const auto [path, stored] = write_chunk(chunk.chunk, chunk.bytes);
-                written.push_back(path);
-                if (chunk.known) { refilled.emplace_back(hex_key(chunk.chunk.hash), stored.bytes); }
-                stored_written += stored.bytes;
+            std::uint64_t evicted_before_room = 0;
+            {
+                std::scoped_lock lock(mutex_);
+                evicted_before_room = stats_.evicted_for_space + stats_.expired;
+            }
+            make_room_on_volume_locked(description.id, manifest.out.size() + result.chunk_bytes_written, reused,
+                                       pinned);
+            {
+                // Images were given up for this one: it is written to the end now (a stop would
+                // lose them for nothing; see Source::finish).
+                std::scoped_lock lock(mutex_);
+                if (stats_.evicted_for_space + stats_.expired != evicted_before_room) { image.finish(); }
+            }
+            // Second pass: the new chunks, written as they are read again.
+            if (result.chunk_bytes_written != 0) {
+                image.rewind();
+                std::size_t index = 0;
+                read_image(false, [&](Segment&, std::span<const std::uint8_t> bytes) {
+                    const ChunkRef& chunk = all_chunks.at(index);
+                    const Planned plan    = planned.at(index++);
+                    if (!plan.write) { return; }
+                    if (bytes.size() != chunk.length || hash(bytes) != chunk.hash) {
+                        throw std::logic_error("context store image source changed between its two reads");
+                    }
+                    const auto [path, stored] = write_chunk(chunk, bytes);
+                    written.push_back(path);
+                    if (plan.known) { refilled.emplace_back(hex_key(chunk.hash), stored.bytes); }
+                    stored_written += stored.bytes;
+                });
             }
             write_atomically(manifest_path(description.id), manifest.out);
         }
+    } catch (const Aborted&) {
+        undo();
+        throw;
+    } catch (...) {
+        undo();
+        std::scoped_lock lock(mutex_);
+        ++stats_.put_failures;
+        throw;
+    }
 
+    try {
         Entry entry;
         entry.info = Info{.id           = description.id,
                           .binding      = description.binding,
                           .tokens       = description.tokens,
-                          .image_bytes  = image.size(),
+                          .image_bytes  = image_size,
                           .created_ms   = now,
                           .last_used_ms = now,
                           .checkpoints  = description.checkpoints,
@@ -1463,6 +1672,10 @@ ContextStore::PutResult ContextStore::put(const Description& description,
         }
         if (had_previous) { release_references(replaced); }
         write_used(description.id, now);
+        // Retirements the replaced version of this id still owed (it was never published):
+        // this write owes them now.
+        std::vector<Retirement> inherited;
+        if (had_previous) { inherited = replaced.owed; }
         std::vector<Retirement> superseded;
         std::vector<std::string> prefixes_used;
         if (!description.prefix_digests.empty()) {
@@ -1509,18 +1722,36 @@ ContextStore::PutResult ContextStore::put(const Description& description,
                     enqueue_remote({RemoteTask::Kind::Touch, prefix, {}, {}, {}, {}});
                 }
             }
+        }
+        if (options_.remote) {
+            // What the superseded images still owed passes to this one too. Recorded before they
+            // are removed here, so a restart before the upload still retires them.
+            std::vector<Retirement> carried = inherited;
             for (const Retirement& other : superseded) {
-                remove_entry_locked(other.id, false);
-                ++stats_.superseded;
+                merge_retirements(carried, entries_.at(other.id).owed);
             }
-            if (options_.remote && !superseded.empty()) {
-                // Until this image's upload deletes their manifests from the bucket, a refresh
-                // must not register them again.
-                std::scoped_lock remote_lock(remote_mutex_);
-                for (const Retirement& other : superseded) {
-                    remote_failed_[other.id] = {std::numeric_limits<std::int64_t>::max(), now};
-                }
+            std::vector<Retirement> owed = superseded;
+            merge_retirements(owed, carried);
+            Entry& written = entries_.at(description.id);
+            if (write_retirements_locked(description.id, owed)) {
+                inherited = std::move(carried);
+                set_owed_locked(written, std::move(owed)); // removes the superseded images too
+            } else {
+                // Not recorded: the older images are not superseded by this write (they stay
+                // here, each with its own record, and the next write of the conversation
+                // supersedes them) rather than removed with nothing on disk to retire them by.
+                // The record on disk is still the replaced version's.
+                superseded.clear();
+                set_owed_locked(written, inherited);
             }
+            // The replaced version owes nothing now: this one does.
+            std::scoped_lock remote_lock(remote_mutex_);
+            release_retirements_locked(replaced.owed);
+            replaced.owed.clear();
+        }
+        for (const Retirement& other : superseded) {
+            remove_entry_locked(other.id, false);
+            ++stats_.superseded;
         }
         ++stats_.puts;
         stats_.bytes_written += result.chunk_bytes_written;
@@ -1533,7 +1764,7 @@ ContextStore::PutResult ContextStore::put(const Description& description,
             const Entry& written = entries_.at(description.id);
             enqueue_upload(description.id, written.generation, written.info.created_ms,
                            std::vector<std::uint8_t>(manifest.out.begin(), manifest.out.end()),
-                           std::move(upload_chunks), std::move(superseded));
+                           std::move(upload_chunks), std::move(superseded), std::move(inherited));
         }
     } catch (...) {
         for (const fs::path& path : written) { remove_quietly(path); }
@@ -1824,6 +2055,13 @@ std::optional<std::vector<std::uint8_t>> ContextStore::load(
     return std::nullopt;
 }
 
+std::uint64_t ContextStore::load_scratch_bytes(std::uint64_t image_bytes) const noexcept {
+    if (!options_.remote) { return 0; }
+    // Each fetcher holds one chunk: as it arrives, in a buffer that grows by doubling (old and new
+    // are both held while it does), and then also decompressed.
+    return 3 * std::min<std::uint64_t>(image_bytes, kFetchThreads * options_.chunk_bytes);
+}
+
 std::vector<ContextStore::Info> ContextStore::list() const {
     std::scoped_lock lock(mutex_);
     std::vector<Info> out;
@@ -1986,19 +2224,22 @@ void ContextStore::enqueue_remote(RemoteTask task) {
 // The size limit bounds the files the queue holds too: see maintain_locked().
 void ContextStore::enqueue_upload(const std::string& id, std::uint64_t generation,
                                   std::int64_t created_ms, std::vector<std::uint8_t> manifest,
-                                  std::vector<ChunkRef> chunks, std::vector<Retirement> superseded) {
+                                  std::vector<ChunkRef> chunks, std::vector<Retirement> superseded,
+                                  std::vector<Retirement> inherited) {
     std::vector<ChunkRef> unused;
     bool queued = false;
     {
         std::scoped_lock lock(remote_mutex_);
         if (remote_stopping_) {
             unused = std::move(chunks);
-            release_retirements_locked(superseded);
         } else {
             auto ready = std::chrono::steady_clock::now() + options_.remote_upload_delay;
             // A queued upload of an image this write superseded is not needed: this one has
             // everything it has. Its wait and the manifests it was to delete pass to this one.
             std::vector<Retirement> retire;
+            // Tasks this call ends. Settled at the end, after what they owed is owned by the
+            // task that takes it over, so no retirement is unblocked in between.
+            std::vector<RemoteTask> ended;
             for (auto it = remote_queue_.begin(); it != remote_queue_.end();) {
                 const bool replaced =
                     it->kind == RemoteTask::Kind::Upload &&
@@ -2009,12 +2250,14 @@ void ContextStore::enqueue_upload(const std::string& id, std::uint64_t generatio
                     continue;
                 }
                 ready = std::min(ready, it->ready);
-                retire.insert(retire.end(), it->retire.begin(), it->retire.end());
+                merge_retirements(retire, it->retire);
                 unused.insert(unused.end(), it->chunks.begin(), it->chunks.end());
                 ++stats_.remote_uploads_skipped; // stats_ is guarded by mutex_, which put() holds
+                ended.push_back(std::move(*it));
                 it = remote_queue_.erase(it);
             }
-            retire.insert(retire.end(), superseded.begin(), superseded.end());
+            merge_retirements(retire, superseded);
+            merge_retirements(retire, inherited);
             std::size_t uploads = 0;
             for (RemoteTask& task : remote_queue_) {
                 if (task.kind != RemoteTask::Kind::Upload) { continue; }
@@ -2023,7 +2266,12 @@ void ContextStore::enqueue_upload(const std::string& id, std::uint64_t generatio
                     unused.insert(unused.end(), task.chunks.begin(), task.chunks.end());
                     task.manifest   = std::move(manifest);
                     task.chunks     = std::move(chunks);
-                    task.retire.insert(task.retire.end(), retire.begin(), retire.end());
+                    // The task keeps what it owed and owes the new ones too.
+                    std::vector<Retirement> owed = task.retire;
+                    merge_retirements(owed, retire);
+                    acquire_retirements_locked(owed);
+                    release_retirements_locked(task.retire);
+                    task.retire     = std::move(owed);
                     task.ready      = std::min(task.ready, ready);
                     task.generation = generation;
                     task.created_ms = created_ms;
@@ -2036,33 +2284,24 @@ void ContextStore::enqueue_upload(const std::string& id, std::uint64_t generatio
                     for (auto it = remote_queue_.begin(); it != remote_queue_.end(); ++it) {
                         if (it->kind == RemoteTask::Kind::Upload) {
                             unused.insert(unused.end(), it->chunks.begin(), it->chunks.end());
-                            release_retirements_locked(it->retire);
+                            ended.push_back(std::move(*it));
                             remote_queue_.erase(it);
                             ++stats_.remote_uploads_dropped;
                             break;
                         }
                     }
                 }
+                acquire_retirements_locked(retire);
                 remote_queue_.push_back(RemoteTask{RemoteTask::Kind::Upload, id, std::move(manifest),
                                                    std::move(chunks), std::move(retire), ready,
                                                    generation, created_ms});
                 queued = true;
             }
+            for (RemoteTask& task : ended) { settle_upload_locked(task); }
         }
     }
     unpin_chunks_locked(unused);
     if (queued) { remote_cv_.notify_one(); }
-}
-
-void ContextStore::release_retirements_locked(const std::vector<Retirement>& retirements) {
-    for (const Retirement& retirement : retirements) {
-        const auto found = remote_failed_.find(retirement.id);
-        // Only the block put() placed (no bucket time can pass it), not a failure of its own.
-        if (found != remote_failed_.end() &&
-            found->second.remote_modified_ms == std::numeric_limits<std::int64_t>::max()) {
-            remote_failed_.erase(found);
-        }
-    }
 }
 
 void ContextStore::remote_loop() {
@@ -2117,6 +2356,8 @@ void ContextStore::remote_loop() {
         } catch (...) {}
         prune_remote_state();
         lock.lock();
+        // A running upload owned its retirements until here, however it ended.
+        if (task.kind == RemoteTask::Kind::Upload) { settle_upload_locked(task); }
         remote_busy_ = false;
         if (remote_queue_.empty()) { remote_idle_cv_.notify_all(); }
     }
@@ -2125,7 +2366,7 @@ void ContextStore::remote_loop() {
     for (RemoteTask& task : remote_queue_) {
         if (task.kind == RemoteTask::Kind::Upload) {
             pinned.insert(pinned.end(), task.chunks.begin(), task.chunks.end());
-            release_retirements_locked(task.retire);
+            settle_upload_locked(task);
         }
     }
     remote_queue_.clear();
@@ -2166,8 +2407,9 @@ bool ContextStore::upload_unpublished(std::string_view binding,
                 } catch (...) { continue; }
                 std::vector<ChunkRef> chunks = entry.chunks;
                 for (const ChunkRef& chunk : chunks) { ++chunks_[hex_key(chunk.hash)].pins; }
+                // What it was to retire survives a restart in its record (see put()).
                 enqueue_upload(id, entry.generation, entry.info.created_ms, std::move(manifest),
-                               std::move(chunks), {});
+                               std::move(chunks), {}, entry.owed);
                 --room;
             }
         }
@@ -2254,24 +2496,18 @@ void ContextStore::upload_image(RemoteTask& task) {
             }
             // The versions this write retires are fenced before its manifest is published: from then
             // on no engine puts them back or registers them, even if the deletes below never
-            // happen (a crash, the bucket failing). If the manifest then fails to go up, the fences
-            // are lifted again, since nothing replaces the versions they cover.
-            std::vector<std::string> fences;
+            // happen (a crash, the bucket failing). If the manifest then fails to go up the fences
+            // stay: the versions they cover were superseded here and are gone from this directory
+            // whatever the upload does, the replacement stays unpublished and is uploaded again
+            // (its next write, or upload_unpublished, with its .retire record), and lifting a fence
+            // could delete one another engine wrote for the same version. At worst a superseded
+            // version stops being registrable before its replacement is in the bucket, which
+            // costs a prefill, never a wrong image.
             for (const Retirement& retired : task.retire) {
-                fences.push_back(remote_tombstone_key(retired.id, retired.created_ms));
+                options_.remote->put(remote_tombstone_key(retired.id, retired.created_ms), {});
             }
-            try {
-                for (const std::string& fence : fences) { options_.remote->put(fence, {}); }
-                // The manifest goes last: an image another engine sees always has its chunks.
-                options_.remote->put(remote_manifest_key(task.id), task.manifest);
-            } catch (const std::exception&) {
-                for (const std::string& fence : fences) {
-                    try {
-                        options_.remote->remove(fence);
-                    } catch (const std::exception&) {}
-                }
-                throw;
-            }
+            // The manifest goes last: an image another engine sees always has its chunks.
+            options_.remote->put(remote_manifest_key(task.id), task.manifest);
             ++objects;
             bytes += task.manifest.size();
         }
@@ -2285,33 +2521,45 @@ void ContextStore::upload_image(RemoteTask& task) {
             std::scoped_lock io(io_mutex_);
             std::scoped_lock lock(mutex_);
             const auto found = entries_.find(task.id);
-            if (!fenced_out && found != entries_.end() && found->second.generation == task.generation) {
-                found->second.published    = true;
-                found->second.published_at = std::chrono::steady_clock::now();
-                write_published_locked(task.id, task.manifest);
+            if (found != entries_.end() && found->second.generation == task.generation) {
+                if (!fenced_out) {
+                    found->second.published    = true;
+                    found->second.published_at = std::chrono::steady_clock::now();
+                    write_published_locked(task.id, task.manifest);
+                }
+                // Its retirements are fenced, published or fenced out alike: it owes none. (A newer
+                // write of the id has its own record, holding these too.)
+                remove_quietly(retirements_path(task.id));
+                set_owed_locked(found->second, {});
             }
         }
         // The images this one superseded leave the bucket, or every engine keeps registering
         // them and a new one downloads every turn of every conversation at start-up. Their
         // chunks are mostly this image's too; the rest expire under the bucket's lifecycle rule.
-        // Deletions that failed before are retried here.
-        std::vector<std::string> retire;
-        for (const Retirement& retired : task.retire) { retire.push_back(retired.id); }
-        task.retire.clear();
+        // Deletions that failed before are retried here. The versions are fenced now, which keeps
+        // them from being registered: they need no block any longer.
+        // (The task owns its retirements until remote_loop() settles it.)
+        std::vector<Retirement> retire = task.retire;
         {
             std::scoped_lock lock(remote_mutex_);
             retire.insert(retire.end(), retire_backlog_.begin(), retire_backlog_.end());
             retire_backlog_.clear();
         }
         for (std::size_t index = 0; index < retire.size(); ++index) {
-            const std::string& retired = retire[index];
+            const Retirement& retired = retire[index];
             {
+                std::scoped_lock io(io_mutex_);
                 std::scoped_lock lock(mutex_);
-                // Written here again since: that write is the bucket's copy now.
-                if (entries_.find(retired) != entries_.end()) { continue; }
+                const auto held = entries_.find(retired.id);
+                if (held != entries_.end()) {
+                    // Written here again since: that write is the bucket's copy now.
+                    if (held->second.info.created_ms != retired.created_ms) { continue; }
+                    // The retired version itself, registered again before it was blocked.
+                    remove_entry_locked(retired.id, false);
+                }
             }
             try {
-                options_.remote->remove(remote_manifest_key(retired));
+                options_.remote->remove(remote_manifest_key(retired.id));
             } catch (const std::exception&) {
                 // The bucket is failing: keep the rest (bounded) for the next upload.
                 constexpr std::size_t kMaximumRetireBacklog = 4096;
@@ -2324,14 +2572,10 @@ void ContextStore::upload_image(RemoteTask& task) {
             }
             std::scoped_lock lock(mutex_);
             ++stats_.remote_retired;
-            std::scoped_lock remote_lock(remote_mutex_);
-            remote_failed_.erase(retired);
         }
-    } else {
-        // Not published: the images it superseded are still the bucket's latest copies.
-        std::scoped_lock lock(remote_mutex_);
-        release_retirements_locked(task.retire);
     }
+    // Not published: what it retires stays owed by the image's record (or a newer write's) for
+    // the next upload of the image; the task's own share is released when remote_loop() settles it.
     std::scoped_lock io(io_mutex_);
     std::scoped_lock lock(mutex_);
     unpin_chunks_locked(task.chunks);
@@ -2830,6 +3074,16 @@ bool ContextStore::register_remote_image(const ObjectInfo& object, const std::st
     std::scoped_lock lock(mutex_);
     // A refresh and a lookup may register the same image at once: the first one wins.
     if (entries_.find(id) != entries_.end()) { return false; }
+    {
+        // A version a write here retired, still owed: not registered (checked under mutex_, so no
+        // put blocks it between this check and the insertion), and not downloaded again until the
+        // bucket's manifest changes.
+        std::scoped_lock remote_lock(remote_mutex_);
+        if (retiring_.count({id, entry.info.created_ms}) != 0) {
+            remote_failed_[id] = {object.modified_ms, now_ms()};
+            return false;
+        }
+    }
     write_atomically(manifest_path(id), *data);
     write_published_locked(id, *data);
     manifest_total_bytes_ += entry.manifest_bytes;

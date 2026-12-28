@@ -13,6 +13,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <iostream>
 #include <map>
@@ -67,6 +68,11 @@ struct Settings {
     std::uint32_t max_pending        = 8;
     // PrefillScheduleOptions::batch_tokens (0: off).
     std::uint32_t batch_tokens       = 0;
+    // EngineOptions::suspend.enabled (Pageable snapshots, auto_resume on by default).
+    bool suspend = false;
+    // The cost model's HostToDevice copy: per byte and per copy operation (0: free).
+    std::uint64_t upload_ns_per_byte   = 0;
+    std::uint64_t upload_operation_ns  = 0;
 };
 
 class Rig {
@@ -99,6 +105,7 @@ public:
                 instance_.program->add_shared_prefix(group, frontier));
         }
         options.admission_affinity    = settings.admission_affinity;
+        options.suspend.enabled       = settings.suspend;
         options.prefill_schedule      = {.stall_budget_ms      = settings.stall_budget,
                                          .yield_remaining_ms   = settings.yield_ms,
                                          .decode_share_percent = settings.decode_share,
@@ -108,6 +115,8 @@ public:
         ContextMachineCostModel costs;
         costs.prefill.chunk_ns     = kFixedNs;
         costs.prefill.token_ns_q32 = kPerTokenNs << 32U;
+        costs.transfer[1]          = {.operation_ns    = settings.upload_operation_ns,
+                                      .ns_per_byte_q32 = settings.upload_ns_per_byte << 32U};
         core_ = std::make_unique<EngineCore<fake::Instance>>(instance_, device_, options, costs);
     }
 
@@ -174,9 +183,11 @@ public:
 
     // Gives the Engine a context store backed by a bucket. The store must outlive the Rig. Each
     // failed hydration is recorded in hydration_events().
-    void attach_store(ContextStore& store, std::chrono::milliseconds hydration_budget) {
+    void attach_store(ContextStore& store, std::chrono::milliseconds hydration_budget,
+                      std::shared_ptr<StoreMemory> memory = nullptr) {
         core_->set_context_store({.store              = &store,
                                   .binding            = "fake-binding",
+                                  .memory             = std::move(memory),
                                   .hydration_budget   = hydration_budget,
                                   .remote             = true,
                                   .hydration_listener = [this](const ContextStoreHydrationEvent& event) {
@@ -205,6 +216,49 @@ public:
                                   .idle_persist = idle});
     }
 
+    // As attach_store, on local disk only, with the images a writer has yet to store: `visit` offers
+    // them and `read` copies one out (ContextStoreHooks::for_each_queued, read_queued).
+    using Hooks = EngineCore<fake::Instance>::ContextStoreHooks;
+    void attach_store_with_queue(ContextStore& store, std::function<void(const Hooks::VisitQueued&)> visit,
+                                 std::function<bool(const std::string&, std::vector<std::uint8_t>&)> read,
+                                 std::chrono::milliseconds budget = std::chrono::seconds(20),
+                                 std::shared_ptr<StoreMemory> memory = nullptr,
+                                 std::function<void()> release_export_buffer = {}) {
+        core_->set_context_store({.store            = &store,
+                                  .binding          = "fake-binding",
+                                  .for_each_queued  = std::move(visit),
+                                  .read_queued      = std::move(read),
+                                  .memory                = std::move(memory),
+                                  .release_export_buffer = std::move(release_export_buffer),
+                                  .hydration_budget = budget});
+    }
+
+    // Gives the Engine a context store it writes idle conversations to, streamed through
+    // `stream_put` when nothing runs (ContextStoreHooks::stream_put) and otherwise through `write`
+    // within `may_buffer`; `quiet` as ContextStoreHooks::quiet. The store must outlive the Rig.
+    void attach_streaming_store(
+        ContextStore& store, std::function<bool(fake::CheckpointImage&&)> write,
+        std::function<EngineCore<fake::Instance>::ContextStoreHooks::StreamResult(
+            const ContextStore::Description&, ContextStore::Source&, std::span<const ContextStore::Region>)>
+            stream_put,
+        std::function<bool(std::uint64_t)> may_buffer, std::chrono::milliseconds idle,
+        std::chrono::milliseconds quiet, std::function<std::uint64_t()> failures,
+        std::function<EngineCore<fake::Instance>::FailedStoreWrites()> failed_writes) {
+        instance_.program->streams = true;
+        core_->set_context_store({.store         = &store,
+                                  .binding       = "fake-binding",
+                                  .sink          = std::move(write),
+                                  .failures      = std::move(failures),
+                                  .failed_writes = std::move(failed_writes),
+                                  .idle_persist  = idle,
+                                  .stream_put    = std::move(stream_put),
+                                  .may_buffer =
+                                      [ask = std::move(may_buffer)](std::uint64_t bytes, StoreWrite) {
+                                          return !ask || ask(bytes);
+                                      },
+                                  .quiet         = quiet});
+    }
+
     // Gives the Engine a context store it writes public shared prefixes to, through `write`
     // (ContextStoreHooks::shared_sink: stores the image and returns whether it took it), and
     // nothing else. The store must outlive the Rig.
@@ -215,6 +269,7 @@ public:
     }
 
     fake::Program& program() { return *instance_.program; }
+    fake::Instance& instance() { return instance_; }
     EngineCore<fake::Instance>& core() { return *core_; }
 
     [[nodiscard]] std::vector<Event> events() const { return instance_.program->events(); }
@@ -587,6 +642,8 @@ void test_a_short_request_pauses_a_long_prefill_and_it_resumes() {
     }
     require(expected == 8192, "the long prompt was not computed in full\n" + rig.dump());
     require(rig.core().runtime_stats().prefill_yields == 1, "the yield was not counted");
+    require(rig.core().runtime_stats().prefill_yield_snapshot_losses == 0,
+            "a yield that kept its snapshot was counted as a lost one");
 }
 
 // A Host full of cached history has no room for the long prefill's snapshot. Before #332's
@@ -603,6 +660,25 @@ void test_no_yield_when_the_snapshot_does_not_fit() {
     require(rig.count(Event::Kind::PauseStart) == 0,
             "a prefill yielded although its snapshot had no room\n" + rig.dump());
     require(rig.core().runtime_stats().prefill_yields == 0, "a yield was counted");
+}
+
+// #358: a yield's pause is accepted only with a snapshot promised. If the Program still completes it
+// without one (a broken invariant), the long prompt replays, which must stay correct, and the loss
+// is counted so serve warns and exports it rather than letting it pass as an ordinary yield.
+void test_a_yield_that_loses_its_snapshot_is_counted() {
+    Rig rig({.chunk = 1024, .lanes = 1, .yield_ms = 100});
+    rig.program().set_pause_loses_snapshot(true);
+    Result long_result;
+    start_long_prompt(rig, long_result);
+    auto short_result = rig.run(2, 100, 1);
+    rig.release();
+    require(finished(long_result) && finished(short_result), "a request did not finish\n" + rig.dump());
+    const auto done = rig.events_of(1, Event::Kind::PauseDone);
+    require(done.size() == 1 && !done.front().snapshot,
+            "fixture: the yield did not complete without its snapshot\n" + rig.dump());
+    const auto stats = rig.core().runtime_stats();
+    require(stats.prefill_yields == 1, "the yield was not counted");
+    require(stats.prefill_yield_snapshot_losses == 1, "the lost snapshot was not counted");
 }
 
 std::optional<std::size_t> last_index(const std::vector<Event>& events, Event::Kind kind,
@@ -1260,6 +1336,31 @@ void store_session_elsewhere(const std::shared_ptr<MemoryBucket>& bucket, std::u
 // needs ahead of it before it waits for a listing.
 constexpr std::uint32_t kLongPrompt = 40'000;
 
+// A download holds chunks as they arrive besides the image: both have to fit the memory limit.
+void test_a_download_is_charged_to_the_stores_memory() {
+    constexpr std::uint64_t kImage = 64 + 64 * 1024;
+    for (const bool fits : {true, false}) {
+        auto bucket = std::make_shared<MemoryBucket>();
+        StoreDirectory directory;
+        ContextStore store(bucket_store_options(directory.path(), bucket));
+        require(store_drained(store), "the start-up refresh did not finish");
+        store_session_elsewhere(bucket, 7, 30'000, 64 * 1024);
+        StoreDirectory local_directory;
+        ContextStore local({.directory = local_directory.path(), .chunk_bytes = 4096});
+        const std::uint64_t scratch = store.load_scratch_bytes(kImage);
+        require(scratch >= 8 * 2 * 4096 && local.load_scratch_bytes(kImage) == 0,
+                "the download's memory is not counted, or is without a bucket");
+        auto memory = std::make_shared<StoreMemory>(kImage + scratch - (fits ? 0 : 1));
+        Rig rig({.chunk = 1024, .lanes = 1});
+        rig.attach_store(store, std::chrono::seconds(2), memory);
+        auto result = rig.run(7, kLongPrompt, 1);
+        require(finished(result), "the request did not finish\n" + rig.dump());
+        require(store.stats().remote_download_bytes == (fits ? 64 * 1024 : 0),
+                "a download went past the store's memory limit, or one within it was not made");
+        require(memory->held() == (fits ? kImage : 0), "a finished download is still charged");
+    }
+}
+
 void test_a_request_that_finds_nothing_lists_the_bucket_once_and_fetches() {
     auto bucket = std::make_shared<MemoryBucket>();
     StoreDirectory directory;
@@ -1549,6 +1650,153 @@ void test_an_import_that_throws_fails_only_the_hydration() {
     }
 }
 
+// A stored image is read whole, but only the checkpoint the request resumes from is copied to the
+// device (issue #288). One conversation's 16 MiB image holds checkpoints at 30,000, 20,000 and
+// 10,000 tokens. Resuming a 40,000-token prompt (4.4 s of prefill) from 30,000 leaves 1.1 s; at
+// 250 ns per uploaded byte the whole image would take 4.2 s to copy, so whole-image pricing never
+// read it. The checkpoint's own 960 KB take 0.24 s: worth the read. The same bytes split into a
+// million copies at 10 us each take 10 s: not worth it.
+void test_hydration_prices_the_selected_checkpoints_upload() {
+    auto bucket = std::make_shared<MemoryBucket>();
+    StoreDirectory directory;
+    ContextStore store(bucket_store_options(directory.path(), bucket));
+    require(store_drained(store), "the start-up refresh did not finish");
+    constexpr std::size_t kBytes = std::size_t{16} << 20U;
+    ContextStore::Description description;
+    description.id      = session_id(7, 30'000);
+    description.binding = "fake-binding";
+    description.tokens  = 30'000;
+    for (const std::uint32_t frontier : {30'000U, 20'000U, 10'000U}) {
+        description.checkpoints.push_back({.frontier = frontier, .digests = {7, 0}, .identity_tag = 0});
+    }
+    std::vector<std::uint8_t> image(64 + kBytes, 7);
+    (void)store.put(description, image, std::array{ContextStore::Region{64, kBytes}});
+    require(store.find(description.id).has_value(), "the session was not stored");
+    // Whether the request read the image back (the fake imports nothing, so a read is counted as
+    // a failed hydration), with the checkpoint's KV in `copies` copies at 32 bytes per token.
+    const auto hydrated = [&](std::uint32_t copies) {
+        Rig rig({.chunk = 1024, .lanes = 1, .upload_ns_per_byte = 250, .upload_operation_ns = 10'000});
+        rig.program().stored_transfers = [copies](std::uint32_t frontier) {
+            return std::vector<ContextTransferRequirement>{
+                {.resource   = ContextResourceClass::MainKV,
+                 .direction  = ContextTransferDirection::HostToDevice,
+                 .units      = std::uint64_t{frontier} * 32,
+                 .page_count = frontier / 256,
+                 .work       = {.payload_bytes = std::uint64_t{frontier} * 32, .copy_operations = copies}}};
+        };
+        rig.attach_store(store, std::chrono::seconds(2));
+        auto result = rig.run(7, kLongPrompt, 1);
+        require(finished(result), "the request did not finish\n" + rig.dump());
+        const auto events = rig.hydration_events();
+        require(events.size() <= 1 && (events.empty() || events[0].frontier == 30'000),
+                "the hydration did not read the deepest checkpoint");
+        return rig.core().runtime_stats().context_store_hydration_failures == 1;
+    };
+    require(hydrated(4), "a checkpoint whose own upload is cheap was not read back: the whole "
+                         "image's upload was priced");
+    require(!hydrated(1'000'000), "a checkpoint split into a million copies was read back: its "
+                                  "copy count was not priced");
+}
+
+// A stored session is read back, but the Host room its import needs is held (issue: a 237K-token
+// session was then prefilled from nothing for four minutes, holding up every other request).
+struct ParkedImport {
+    StoreDirectory directory;
+    ContextStore store{[this] {
+        ContextStore::Options options;
+        options.directory   = directory.path();
+        options.chunk_bytes = 4096;
+        return options;
+    }()};
+    Rig rig{{.chunk = 1024, .lanes = 2}};
+    std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
+
+    // The tier holds 100 bytes; the image takes `needs` and other requests hold `held`.
+    ParkedImport(std::size_t needs, std::size_t held, std::chrono::milliseconds budget) {
+        const auto image = rig.program().image_of(15, 30'000);
+        ContextStore::Description description;
+        description.id      = session_id(15, 30'000);
+        description.binding = "fake-binding";
+        description.tokens  = 30'000;
+        description.checkpoints.push_back({.frontier = 30'000, .digests = {15, 0}, .identity_tag = 0});
+        std::vector<ContextStore::Region> regions;
+        for (const auto& region : image.regions) { regions.push_back({region.offset, region.length}); }
+        (void)store.put(description, image.bytes, regions);
+        require(store.find(description.id).has_value(), "fixture: the session was not stored");
+        rig.attach_store(store, budget);
+        rig.program().set_host_capacity(100);
+        rig.program().image_host_bytes = needs;
+        rig.program().held_host_bytes  = held;
+    }
+    [[nodiscard]] std::uint64_t gave_up() const {
+        return const_cast<Rig&>(rig).core().runtime_stats().context_store_hydration_failures_by_reason
+            [static_cast<std::size_t>(ContextStoreHydrationFailure::HostCapacity)];
+    }
+};
+
+void test_a_read_back_session_waits_for_host_room() {
+    ParkedImport f(64, 80, std::chrono::seconds(20));
+    auto busy    = f.rig.run(9, 64, 1'000'000, f.cancel); // another request keeps the GPU
+    auto resumed = f.rig.run(15, kLongPrompt, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    require(f.rig.program().imports() == 0 && f.gave_up() == 0 &&
+                f.rig.events_of(15, Event::Kind::Prefill).empty(),
+            "a stored session was prefilled while its Host room was about to come back\n" + f.rig.dump());
+    // Measuring an image reads all of it, on the worker the other request needs: once is enough.
+    require(f.rig.program().images_measured == 1, "the waiting image was measured " +
+                                                      std::to_string(f.rig.program().images_measured.load()) + " times");
+    f.rig.program().held_host_bytes = 0;
+    require(f.rig.wait_for([&] { return f.rig.program().imports() == 1; }, std::chrono::milliseconds(1200)),
+            "the session was not imported once there was room\n" + f.rig.dump());
+    require(f.gave_up() == 0, "the import that waited was counted as failed for room");
+    f.cancel->store(true, std::memory_order_release);
+    require(finished(resumed) && finished(busy), "a request did not finish\n" + f.rig.dump());
+}
+
+// Waiting longer than the prefill it saves (3.3 s here) would only make the request later.
+void test_the_wait_for_host_room_ends_with_the_prefill_it_saves() {
+    ParkedImport f(64, 80, std::chrono::seconds(60));
+    auto busy        = f.rig.run(9, 64, 1'000'000, f.cancel);
+    const auto start = Clock::now();
+    auto resumed     = f.rig.run(15, kLongPrompt, 1);
+    require(f.rig.wait_for([&] { return f.gave_up() == 1; }, std::chrono::seconds(10)),
+            "the request waited for Host room without end\n" + f.rig.dump());
+    require(Clock::now() - start >= std::chrono::seconds(2), "the request hardly waited for Host room");
+    require(finished(resumed), "the request did not prefill after its wait\n" + f.rig.dump());
+    f.cancel->store(true, std::memory_order_release);
+    require(finished(busy), "the other request did not finish\n" + f.rig.dump());
+}
+
+// Nothing to wait for: an image larger than the tier, or no other request that could give room back.
+void check_no_wait_for_host_room(std::size_t needs, std::size_t held, bool with_another) {
+    ParkedImport f(needs, held, std::chrono::seconds(60));
+    std::optional<decltype(f.rig.run(9, 64, 1, f.cancel))> busy;
+    if (with_another) { busy.emplace(f.rig.run(9, 64, 1'000'000, f.cancel)); }
+    auto resumed = f.rig.run(15, kLongPrompt, 1);
+    require(f.rig.wait_for([&] { return f.gave_up() == 1; }, std::chrono::milliseconds(1500)),
+            "a request waited for Host room that could not come\n" + f.rig.dump());
+    f.cancel->store(true, std::memory_order_release);
+    require(finished(resumed) && (!busy || finished(*busy)), "a request did not finish\n" + f.rig.dump());
+}
+void test_an_image_larger_than_the_tier_is_not_waited_for() { check_no_wait_for_host_room(128, 0, true); }
+void test_room_nobody_can_give_back_is_not_waited_for() { check_no_wait_for_host_room(64, 80, false); }
+
+// A request cancelled while it waits leaves nothing behind that a later one trips over.
+void test_a_request_cancelled_while_it_waits_for_room() {
+    ParkedImport f(64, 80, std::chrono::seconds(60));
+    auto busy  = f.rig.run(9, 64, 1'000'000, f.cancel);
+    auto gone  = std::make_shared<std::atomic<bool>>(false);
+    auto first = f.rig.run(15, kLongPrompt, 1, gone);
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    gone->store(true, std::memory_order_release);
+    require(finished(first), "the cancelled request did not finish\n" + f.rig.dump());
+    f.rig.program().held_host_bytes = 0;
+    auto second = f.rig.run(15, kLongPrompt, 1);
+    require(f.rig.wait_for([&] { return f.rig.program().imports() == 1; }, std::chrono::seconds(3)),
+            "the session was not read back for the next request\n" + f.rig.dump());
+    f.cancel->store(true, std::memory_order_release);
+    require(finished(second) && finished(busy), "a request did not finish\n" + f.rig.dump());
+}
 
 // ---- idle writes ---------------------------------------------------------------------------
 
@@ -1777,6 +2025,633 @@ void test_a_flush_writes_unsaved_sessions_with_idle_writes_off() {
     require(flushed && writes == 1 && store.find(id).has_value(),
             "the flush did not write exactly the unsaved session: " + std::to_string(writes.load()) +
                 " writes");
+}
+
+
+// ---- streamed writes, the writer's budget and the quiet period ----
+
+using StreamResult = EngineCore<fake::Instance>::ContextStoreHooks::StreamResult;
+
+// What the tests' stream_put does: ContextStore::put from the source, as the Engine does.
+struct StreamedPuts {
+    ContextStore& store;
+    std::atomic<int> calls{0};
+    std::atomic<int> stored{0};
+    std::atomic<int> abandoned{0};
+    std::function<void()> before; // run on the worker before each put
+    StreamResult operator()(const ContextStore::Description& description, ContextStore::Source& source,
+                            std::span<const ContextStore::Region> regions) {
+        ++calls;
+        if (before) { before(); }
+        try {
+            (void)store.put(description, source, regions);
+        } catch (const ContextStore::Aborted&) {
+            ++abandoned;
+            return StreamResult::Abandoned;
+        } catch (...) { return StreamResult::Failed; }
+        ++stored;
+        return StreamResult::Stored;
+    }
+};
+
+// A stored session of conversation `group` whose write "failed": the Engine holds it unsaved. The
+// removal is reconciled before the failure is reported, as the writer would see them.
+void unsaved_session(Rig& rig, ContextStore& store, FailedWrites& failed, std::uint64_t group) {
+    const auto image = rig.program().image_of(group, 4096);
+    const auto id    = ContextStore::image_id(image.keys.front().digests, 4096, image.keys.front().identity_tag, false);
+    put_image(store, image);
+    restore_stored(rig, store, group);
+    require(store.erase(id), "the image could not be erased");
+    (void)rig.core().unsaved_store_sessions();
+    failed.fail(id);
+    require(rig.core().unsaved_store_sessions() == 1, "the failed write did not leave the session unsaved");
+}
+
+// With nothing to run, an idle session is written from the cache through the stream, not copied out
+// for the writer, and the store holds exactly its image.
+void test_an_idle_session_is_streamed_when_nothing_runs() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    std::atomic<int> buffered{0};
+    StreamedPuts streamed{store};
+    FailedWrites failed;
+    rig.attach_streaming_store(
+        store, [&](fake::CheckpointImage&&) { ++buffered; return true; }, std::ref(streamed), {},
+        std::chrono::milliseconds(50), std::chrono::milliseconds(0), [&] { return failed.failures(); },
+        [&] { return failed.take(); });
+    unsaved_session(rig, store, failed, 1);
+    require(rig.wait_for([&] { return rig.core().unsaved_store_sessions() == 0; }, std::chrono::seconds(5)),
+            "the idle session was not written\n" + rig.dump());
+    require(streamed.stored == 1 && buffered == 0, "the session was not streamed: " + std::to_string(streamed.stored) +
+                                                      " streamed, " + std::to_string(buffered) + " copied out");
+    const auto listed = store.list();
+    require(listed.size() == 1 && store.load(listed.front().id).has_value(), "the store does not hold the session");
+    const auto stats = rig.core().runtime_stats();
+    require(stats.context_store_streamed_writes == 1 && stats.context_store_idle_writes == 1,
+            "the streamed write was not counted");
+}
+
+// --context-store-quiet-seconds: nothing is written while requests run or until the server has
+// been quiet that long after the last one; then it is streamed.
+void test_quiet_mode_waits_for_the_server_to_be_quiet() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    std::atomic<int> buffered{0};
+    StreamedPuts streamed{store};
+    FailedWrites failed;
+    constexpr auto quiet = std::chrono::milliseconds(1500);
+    rig.attach_streaming_store(
+        store, [&](fake::CheckpointImage&&) { ++buffered; return true; }, std::ref(streamed), {},
+        std::chrono::milliseconds(50), quiet, [&] { return failed.failures(); }, [&] { return failed.take(); });
+    unsaved_session(rig, store, failed, 1);
+    auto busy = rig.run(9, 64, 1500); // runs for about 1.5 s
+    require(finished(busy), "the request did not finish\n" + rig.dump());
+    const auto ended = Clock::now();
+    std::this_thread::sleep_for(quiet / 2);
+    require(streamed.calls == 0 && buffered == 0, "a session was written before the server was quiet");
+    require(rig.wait_for([&] { return rig.core().unsaved_store_sessions() == 0; }, std::chrono::seconds(10)),
+            "the session was not written once the server was quiet\n" + rig.dump());
+    require(Clock::now() - ended >= quiet - std::chrono::milliseconds(100),
+            "the session was written before the quiet period ended");
+    require(streamed.stored >= 1 && buffered == 0, "quiet mode did not stream the sessions");
+}
+
+// A request arriving while a session is streamed stops the write at once; the session is written
+// again once the request is done.
+void test_a_streamed_write_stops_for_a_request() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    StreamedPuts streamed{store};
+    std::mutex gate;
+    std::condition_variable cv;
+    bool entered = false, submitted = false;
+    streamed.before = [&] {
+        std::unique_lock lock(gate);
+        if (entered) { return; } // only the first write is interrupted
+        entered = true;
+        cv.notify_all();
+        cv.wait_for(lock, std::chrono::seconds(10), [&] { return submitted; });
+    };
+    FailedWrites failed;
+    rig.attach_streaming_store(
+        store, [&](fake::CheckpointImage&&) { return true; }, std::ref(streamed), {}, std::chrono::milliseconds(50),
+        std::chrono::milliseconds(0), [&] { return failed.failures(); }, [&] { return failed.take(); });
+    unsaved_session(rig, store, failed, 1);
+    {
+        std::unique_lock lock(gate);
+        require(cv.wait_for(lock, std::chrono::seconds(10), [&] { return entered; }), "no write was started");
+    }
+    auto request = rig.run(9, 64, 200);
+    {
+        std::lock_guard lock(gate);
+        submitted = true;
+        cv.notify_all();
+    }
+    require(finished(request), "the request did not finish\n" + rig.dump());
+    require(rig.wait_for([&] { return rig.core().unsaved_store_sessions() == 0; }, std::chrono::seconds(10)),
+            "the session was not written after the request\n" + rig.dump());
+    const auto stats = rig.core().runtime_stats();
+    require(streamed.abandoned == 1 && streamed.stored >= 1 && stats.context_store_streams_abandoned == 1,
+            "the write did not stop for the request and resume after it: " + std::to_string(streamed.abandoned) +
+                " abandoned, " + std::to_string(streamed.stored) + " stored");
+    for (const auto& info : store.list()) {
+        require(store.load(info.id).has_value(), "an image written after the stop cannot be read back");
+    }
+}
+
+// While a request runs, a session the writer has no RAM budget for is not copied out (the request
+// may be using the memory); it is streamed once the Engine is idle.
+void test_a_session_over_the_writer_budget_waits_and_streams() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    std::atomic<int> buffered{0};
+    std::atomic<int> asked{0};
+    StreamedPuts streamed{store};
+    FailedWrites failed;
+    // Idle after 1.5 s: the session turns idle in the middle of the request below.
+    rig.attach_streaming_store(
+        store, [&](fake::CheckpointImage&&) { ++buffered; return true; }, std::ref(streamed),
+        [&](std::uint64_t) { ++asked; return false; }, std::chrono::milliseconds(1500), std::chrono::milliseconds(0),
+        [&] { return failed.failures(); }, [&] { return failed.take(); });
+    unsaved_session(rig, store, failed, 1);
+    auto busy = rig.run(9, 64, 4000); // decodes for about 4 s
+    require(rig.wait_for([&] { return asked > 0; }, std::chrono::seconds(4)),
+            "the writer's budget was not asked while the request ran\n" + rig.dump());
+    require(buffered == 0 && streamed.calls == 0, "a session over the budget was written while a request ran");
+    require(finished(busy), "the request did not finish\n" + rig.dump());
+    require(rig.wait_for([&] { return rig.core().unsaved_store_sessions() == 0; }, std::chrono::seconds(10)),
+            "the session was not streamed once the Engine was idle\n" + rig.dump());
+    require(streamed.stored >= 1 && buffered == 0 && rig.core().runtime_stats().context_store_buffer_refusals > 0,
+            "the session was not streamed, or the refusal not counted");
+}
+
+// A Program that cannot stream is sized before it is copied out: an image over the writer's budget
+// is never exported (the copy itself is the RAM the budget bounds), and is written once it fits.
+void test_an_image_over_the_budget_is_not_exported() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    std::atomic<int> buffered{0};
+    std::atomic<int> asked{0};
+    std::atomic<bool> room{false};
+    StreamedPuts streamed{store};
+    FailedWrites failed;
+    rig.attach_streaming_store(
+        store,
+        [&](fake::CheckpointImage&& image) {
+            put_image(store, image);
+            ++buffered;
+            return true;
+        },
+        std::ref(streamed),
+        [&](std::uint64_t) {
+            ++asked;
+            return room.load();
+        },
+        std::chrono::milliseconds(50), std::chrono::milliseconds(0), [&] { return failed.failures(); },
+        [&] { return failed.take(); });
+    rig.program().streams = false; // copied out, as qwen3_5 images are
+    unsaved_session(rig, store, failed, 1);
+    const auto exports_before = rig.program().exports();
+    require(rig.wait_for([&] { return asked > 0; }, std::chrono::seconds(5)),
+            "the writer's budget was not asked\n" + rig.dump());
+    require(rig.program().exports() == exports_before && rig.program().sizings() > 0 && buffered == 0,
+            "an image over the writer's budget was exported");
+    room = true;
+    require(rig.wait_for([&] { return rig.core().unsaved_store_sessions() == 0; }, std::chrono::seconds(10)),
+            "the session was not written once it fit the budget\n" + rig.dump());
+    require(buffered == 1 && streamed.calls == 0 && rig.core().runtime_stats().context_store_buffer_refusals > 0,
+            "the session was not copied out once it fit, or the refusal not counted");
+}
+
+void put_session(ContextStore& store, const fake::CheckpointImage& image, std::uint64_t group) {
+    ContextStore::Description description;
+    description.id      = session_id(group, image.tokens);
+    description.binding = "fake-binding";
+    description.tokens  = image.tokens;
+    description.checkpoints.push_back({.frontier = image.tokens, .digests = {group, 0}, .identity_tag = 0});
+    std::vector<ContextStore::Region> regions;
+    for (const auto& region : image.regions) { regions.push_back({region.offset, region.length}); }
+    (void)store.put(description, image.bytes, regions);
+}
+
+struct QueuedImages {
+    StoreDirectory directory;
+    ContextStore store{[this] {
+        ContextStore::Options options;
+        options.directory   = directory.path();
+        options.chunk_bytes = 4096;
+        return options;
+    }()};
+    Rig rig{{.chunk = 1024, .lanes = 1, .context_cache = true}};
+
+    // The request reads back the image at `frontier` (binding it is the model's, not the fake's).
+    void reads_back(std::uint32_t frontier) {
+        require(finished(rig.run(15, kLongPrompt, 1)), "the request did not finish\n" + rig.dump());
+        require(rig.program().imports() == 1 && rig.program().imported_frontier == frontier,
+                "a conversation the machine still held was not read back: " +
+                    std::to_string(rig.program().imports()) + " imports, the last at " +
+                    std::to_string(rig.program().imported_frontier.load()));
+    }
+};
+
+// A conversation evicted seconds ago is in the writer's memory but not in the store yet: its next
+// turn is resumed from there (it was prefilled again, a minute for 100K tokens).
+void test_a_session_still_being_written_is_read_back() {
+    QueuedImages f;
+    auto image         = f.rig.program().image_of(15, 30'000);
+    image.keys.front() = {{15, 0}, 30'000, 0};
+    const auto id      = session_id(15, 30'000);
+    f.rig.attach_store_with_queue(
+        f.store, [&](const Rig::Hooks::VisitQueued& visit) { visit(id, image); },
+        [&](const std::string& wanted, std::vector<std::uint8_t>& bytes) {
+            if (wanted != id) { return false; }
+            bytes = image.bytes;
+            return true;
+        });
+    f.reads_back(30'000);
+}
+
+// The conversation's newer image replaces the one a request chose, before it was read: the request
+// takes the newer one (it was prefilled again, a minute for 81K tokens).
+void test_a_session_replaced_before_it_is_read_is_looked_up_again() {
+    QueuedImages f;
+    put_session(f.store, f.rig.program().image_of(15, 20'000), 15);
+    const auto older = session_id(15, 20'000);
+    const auto newer = f.rig.program().image_of(15, 30'000);
+    std::atomic<bool> replaced{false};
+    f.rig.attach_store_with_queue(
+        f.store, [](const Rig::Hooks::VisitQueued&) {},
+        [&](const std::string& wanted, std::vector<std::uint8_t>&) { // on the reader, before it loads
+            if (wanted == older && !replaced.exchange(true)) {
+                put_session(f.store, newer, 15);
+                (void)f.store.erase(older);
+            }
+            return false;
+        });
+    f.reads_back(30'000);
+    require(replaced, "the fixture did not replace the image");
+}
+
+// An image that is gone each time it is read ends in a prefill, not in looking for ever.
+void test_an_image_that_keeps_disappearing_is_given_up() {
+    QueuedImages f;
+    auto image         = f.rig.program().image_of(15, 30'000);
+    image.keys.front() = {{15, 0}, 30'000, 0};
+    std::atomic<int> reads{0};
+    f.rig.attach_store_with_queue(
+        f.store, [&](const Rig::Hooks::VisitQueued& visit) { visit(session_id(15, 30'000), image); },
+        [&](const std::string&, std::vector<std::uint8_t>&) { return ++reads < 0; });
+    require(finished(f.rig.run(15, kLongPrompt, 1)), "the request did not finish\n" + f.rig.dump());
+    require(reads == 9 && f.rig.program().imports() == 0,
+            "the missing image was read " + std::to_string(reads.load()) + " times");
+}
+
+// The store lists a conversation whose files are gone or damaged: its next turn prefills at once.
+void check_unreadable_files_are_not_waited_for(bool deleted) {
+    QueuedImages f;
+    put_session(f.store, f.rig.program().image_of(15, 30'000), 15);
+    std::vector<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(f.directory.path() / "chunks")) {
+        if (entry.is_regular_file()) { files.push_back(entry.path()); }
+    }
+    require(!files.empty(), "fixture: the session has no chunk files");
+    for (const auto& file : files) {
+        if (deleted) {
+            std::filesystem::remove(file);
+        } else {
+            const std::vector<char> junk(std::filesystem::file_size(file), 'x');
+            std::ofstream(file, std::ios::binary).write(junk.data(), static_cast<std::streamsize>(junk.size()));
+        }
+    }
+    f.rig.attach_store_with_queue(
+        f.store, [](const Rig::Hooks::VisitQueued&) {},
+        [](const std::string&, std::vector<std::uint8_t>&) { return false; });
+    auto result = f.rig.run(15, kLongPrompt, 1);
+    require(f.rig.wait_for([&] { return !f.rig.events_of(15, Event::Kind::Prefill).empty(); }, std::chrono::seconds(2)),
+            "a request waited for a stored conversation that cannot be read\n" + f.rig.dump());
+    require(finished(result) && f.rig.program().imports() == 0, "the request did not prefill\n" + f.rig.dump());
+    require(!f.store.find(session_id(15, 30'000)), "the unreadable conversation is still offered");
+}
+void test_deleted_store_files_are_not_waited_for() { check_unreadable_files_are_not_waited_for(true); }
+void test_damaged_store_files_are_not_waited_for() { check_unreadable_files_are_not_waited_for(false); }
+
+// The disk hangs, or every read is slow and finds nothing: the request waits its budget, once.
+void check_slow_reads_share_one_budget(std::chrono::milliseconds each) {
+    QueuedImages f;
+    auto image         = f.rig.program().image_of(15, 30'000);
+    image.keys.front() = {{15, 0}, 30'000, 0};
+    f.rig.attach_store_with_queue(
+        f.store, [&](const Rig::Hooks::VisitQueued& visit) { visit(session_id(15, 30'000), image); },
+        [&](const std::string&, std::vector<std::uint8_t>&) {
+            std::this_thread::sleep_for(each);
+            return false;
+        },
+        std::chrono::seconds(1));
+    auto result = f.rig.run(15, kLongPrompt, 1);
+    require(f.rig.wait_for([&] { return !f.rig.events_of(15, Event::Kind::Prefill).empty(); }, std::chrono::seconds(2)),
+            "a request waited longer than its budget for the store\n" + f.rig.dump());
+    require(finished(result), "the request did not finish\n" + f.rig.dump());
+}
+void test_a_hung_read_is_given_up_at_the_budget() { check_slow_reads_share_one_budget(std::chrono::seconds(4)); }
+void test_repeated_slow_reads_share_one_budget() { check_slow_reads_share_one_budget(std::chrono::milliseconds(400)); }
+
+// Reading a conversation back is charged to the store's memory limit.
+struct LimitedMemory {
+    QueuedImages f;
+    fake::CheckpointImage image = f.rig.program().image_of(15, 30'000);
+    std::uint64_t size          = 0;
+    std::shared_ptr<StoreMemory> memory;
+    std::atomic<int> released{0};
+    std::optional<StoreMemory::Charge> writer; // what the writer holds
+
+    explicit LimitedMemory(double images) {
+        image.keys.front() = {{15, 0}, 30'000, 0};
+        size               = image.bytes.size();
+        memory = std::make_shared<StoreMemory>(static_cast<std::uint64_t>(images * static_cast<double>(size)));
+    }
+    std::size_t extra = 0; // what the read allocates past the image's size
+    std::atomic<int> reads{0};
+    void attach(std::function<void()> release = {}) {
+        f.rig.attach_store_with_queue(
+            f.store, [this](const Rig::Hooks::VisitQueued& visit) { visit(session_id(15, 30'000), image); },
+            [this](const std::string&, std::vector<std::uint8_t>& bytes) {
+                ++reads;
+                bytes.reserve(image.bytes.size() + extra);
+                bytes = image.bytes;
+                return true;
+            },
+            std::chrono::seconds(20), memory, std::move(release));
+    }
+};
+
+void test_a_read_waits_for_the_stores_memory() {
+    LimitedMemory m(1.5);
+    m.writer = m.memory->charge(m.size);
+    m.attach();
+    auto result = m.f.rig.run(15, kLongPrompt, 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    require(m.f.rig.program().imports() == 0 && m.memory->held() == m.size, "a read went past the store's memory limit");
+    m.writer.reset(); // written
+    require(finished(result) && m.f.rig.program().imports() == 1,
+            "a read did not resume once there was memory\n" + m.f.rig.dump());
+}
+
+void test_a_read_has_the_writer_give_up_its_idle_buffer() {
+    LimitedMemory m(1.5);
+    m.writer = m.memory->charge(m.size);
+    m.attach([&m] {
+        m.writer.reset();
+        ++m.released;
+    });
+    auto result = m.f.rig.run(15, kLongPrompt, 1);
+    require(finished(result) && m.f.rig.program().imports() == 1 && m.released == 1,
+            "an idle buffer kept a conversation from being read\n" + m.f.rig.dump());
+}
+
+void test_a_conversation_over_the_memory_limit_is_not_waited_for() {
+    LimitedMemory m(0.5);
+    m.attach();
+    auto result = m.f.rig.run(15, kLongPrompt, 1);
+    require(m.f.rig.wait_for([&] { return !m.f.rig.events_of(15, Event::Kind::Prefill).empty(); }, std::chrono::seconds(2)),
+            "a request waited for memory it can never have\n" + m.f.rig.dump());
+    require(finished(result) && m.f.rig.program().imports() == 0 && m.memory->held() == 0,
+            "a conversation over the limit was read, or left memory charged\n" + m.f.rig.dump());
+}
+
+// What a read allocated is what counts, not what it was expected to.
+void test_a_read_larger_than_expected_is_charged_or_dropped() {
+    for (const bool fits : {true, false}) {
+        LimitedMemory m(1.5);
+        m.extra = fits ? m.size / 4 : m.size;
+        m.attach();
+        auto result = m.f.rig.run(15, kLongPrompt, 1);
+        require(finished(result) && m.f.rig.program().imports() == (fits ? 1 : 0),
+                "a buffer past the store's memory limit was kept, or one within it was not\n" + m.f.rig.dump());
+        require(m.reads == 1, "the image was read " + std::to_string(m.reads.load()) + " times");
+        require(m.memory->held() == (fits ? m.size + m.extra : 0), "the read's buffer is not charged as it is");
+    }
+}
+
+// The writer keeps the memory: the wait ends with the prefill it would have saved.
+void test_a_wait_for_memory_ends() {
+    LimitedMemory m(1.5);
+    m.writer = m.memory->charge(m.size);
+    m.attach();
+    auto result = m.f.rig.run(15, kLongPrompt, 1);
+    require(m.f.rig.wait_for([&] { return !m.f.rig.events_of(15, Event::Kind::Prefill).empty(); }, std::chrono::seconds(12)),
+            "a request waited for memory past the prefill it saves\n" + m.f.rig.dump());
+    require(finished(result) && m.memory->held() == m.size, "a read given up left memory charged");
+}
+
+// Requests whose first tokens are a stored prefix (the fake resumes from shared prefixes only) queue
+// behind one that keeps the lane.
+struct WaitingOnStore {
+    QueuedImages base;
+    Rig& rig = base.rig;
+    std::mutex mutex;
+    fake::CheckpointImage image;
+    std::atomic<int> reads{0};
+    std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
+    std::optional<Result> busy;
+
+    explicit WaitingOnStore(std::uint32_t frontier) : image(rig.program().shared_image_of(7, frontier)) {
+        rig.attach_store_with_queue(
+            base.store,
+            [this](const Rig::Hooks::VisitQueued& visit) {
+                std::lock_guard lock(mutex);
+                visit("image", image);
+            },
+            [this](const std::string&, std::vector<std::uint8_t>& bytes) {
+                std::lock_guard lock(mutex);
+                bytes = image.bytes;
+                ++reads;
+                return true;
+            });
+        busy.emplace(rig.run(9, 64, 1'000'000, cancel));
+        require(rig.wait_for([&] { return !rig.events_of(9, Event::Kind::Bind).empty(); }), "the busy request never ran");
+    }
+    [[nodiscard]] Result ask(std::uint64_t id) {
+        fake::PreparedPrompt prompt{kLongPrompt, id};
+        prompt.shared_group  = 7;
+        prompt.shared_tokens = 30'000;
+        return rig.run_prompt(prompt, 1);
+    }
+    void read(int count) {
+        require(rig.wait_for([&] { return reads == count; }, std::chrono::seconds(5)),
+                "the stored prefix was read " + std::to_string(reads.load()) + " times, not " + std::to_string(count));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200)); // imported, or parked
+    }
+    void resumes(std::uint64_t id, Result& result) {
+        require(finished(result), "the request did not finish\n" + rig.dump());
+        require(rig.events_of(id, Event::Kind::Bind).front().position == 30'000,
+                "a stored conversation was prefilled again\n" + rig.dump());
+    }
+};
+
+// What a waiting request read back is taken by an older one before its turn: it is read back again
+// (production-shaped load, 150K tokens: prefilled from nothing, first token after six minutes).
+void test_a_read_back_source_lost_while_waiting_is_read_back_again() {
+    WaitingOnStore f(30'000);
+    auto waiting = f.ask(15);
+    f.read(1);
+    f.rig.program().lost_shared = 1;
+    f.cancel->store(true, std::memory_order_release);
+    f.resumes(15, waiting);
+    require(f.reads == 2, "the lost prefix was read back " + std::to_string(f.reads.load()) + " times");
+}
+
+// A source that is lost each time the request is admitted from it is read back as often as an image
+// that keeps disappearing, and then the request prefills.
+void test_a_source_lost_at_every_admission_is_given_up() {
+    WaitingOnStore f(30'000);
+    auto waiting = f.ask(15);
+    f.read(1);
+    f.rig.program().lose_at_bind = true;
+    f.cancel->store(true, std::memory_order_release);
+    require(finished(waiting), "the request did not finish\n" + f.rig.dump());
+    require(f.reads == 9, "the lost prefix was read back " + std::to_string(f.reads.load()) + " times");
+    require(f.rig.events_of(15, Event::Kind::Bind).front().position == 0, "the request did not prefill");
+}
+
+// How long to wait for Host room is weighed against the prefill as things are, not as they were: a
+// 237K session gave up after 5 s because most of it was in the cache when it began to wait, and
+// then prefilled for four minutes because that was gone.
+void test_the_wait_for_host_room_outlasts_a_source_that_is_lost() {
+    WaitingOnStore f(29'000);
+    auto first = f.ask(14);
+    f.read(1); // 29,000 tokens are in the cache now
+    f.rig.program().set_host_capacity(100);
+    f.rig.program().image_host_bytes = 64;
+    f.rig.program().held_host_bytes  = 80;
+    {
+        std::lock_guard lock(f.mutex);
+        f.image = f.rig.program().shared_image_of(7, 30'000);
+    }
+    auto second = f.ask(15);
+    f.read(2); // parked, with a short prefill ahead of it
+    f.rig.program().lost_shared = 1;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    require(f.rig.core().runtime_stats().context_store_hydration_failures_by_reason
+                    [static_cast<std::size_t>(ContextStoreHydrationFailure::HostCapacity)] == 0,
+            "the wait ended on what the cache no longer has");
+    f.rig.program().held_host_bytes = 0;
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    f.cancel->store(true, std::memory_order_release);
+    f.resumes(15, second);
+    require(finished(first), "the first request did not finish\n" + f.rig.dump());
+}
+
+// `count` stored sessions whose writes "failed", as unsaved_session leaves one. The store's idle
+// time must be long enough that none is written while this runs.
+void unsaved_sessions(Rig& rig, ContextStore& store, FailedWrites& failed, std::uint64_t count) {
+    std::vector<std::string> ids;
+    for (std::uint64_t group = 1; group <= count; ++group) {
+        const auto image = rig.program().image_of(group, 4096);
+        ids.push_back(ContextStore::image_id(image.keys.front().digests, 4096, image.keys.front().identity_tag, false));
+        put_image(store, image);
+        restore_stored(rig, store, group);
+    }
+    for (const auto& id : ids) { require(store.erase(id), "the image could not be erased"); }
+    (void)rig.core().unsaved_store_sessions();
+    for (const auto& id : ids) { failed.fail(id); }
+    require(rig.core().unsaved_store_sessions() == count, "the failed writes did not leave the sessions unsaved");
+}
+
+// A session the writer has no room for does not hold back the ones behind it (v0.26.0 asked about
+// the deepest one again every four seconds, and wrote none of the others while it stayed cached).
+void test_a_refused_session_does_not_hold_back_the_others() {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    std::atomic<int> asked{0};
+    std::atomic<int> written{0};
+    StreamedPuts streamed{store};
+    FailedWrites failed;
+    rig.attach_streaming_store(
+        store,
+        [&](fake::CheckpointImage&& image) {
+            put_image(store, image);
+            ++written;
+            return true;
+        },
+        std::ref(streamed), [&](std::uint64_t) { return asked++ != 0; }, // the first one asked about
+        std::chrono::milliseconds(1500), std::chrono::milliseconds(0), [&] { return failed.failures(); },
+        [&] { return failed.take(); });
+    rig.program().streams = false;
+    unsaved_sessions(rig, store, failed, 2);
+    auto busy = rig.run(9, 64, 6000);
+    require(rig.wait_for([&] { return asked > 0; }, std::chrono::seconds(5)),
+            "the writer was never asked for room\n" + rig.dump());
+    require(rig.wait_for([&] { return written >= 1; }, std::chrono::milliseconds(1500)),
+            "a refused session held back the one behind it\n" + rig.dump());
+    require(finished(busy), "the request did not finish\n" + rig.dump());
+}
+
+// Background copies run on the worker with every lane waiting: while a request runs they take at
+// most a fifth of the time, whether the writer takes the copies or not.
+void check_background_copies_leave_the_worker_to_requests(bool taken) {
+    StoreDirectory directory;
+    ContextStore::Options options;
+    options.directory   = directory.path();
+    options.chunk_bytes = 4096;
+    ContextStore store(options);
+    Rig rig({.chunk = 1024, .lanes = 1, .context_cache = true});
+    StreamedPuts streamed{store};
+    FailedWrites failed;
+    rig.attach_streaming_store(
+        store,
+        [&](fake::CheckpointImage&& image) {
+            if (taken) { put_image(store, image); }
+            return taken;
+        },
+        std::ref(streamed), {}, std::chrono::milliseconds(1500), std::chrono::milliseconds(0),
+        [&] { return failed.failures(); }, [&] { return failed.take(); });
+    rig.program().streams = false;
+    unsaved_sessions(rig, store, failed, 6);
+    // Longer when refused: v0.26.0 tried those again four seconds after the copy began.
+    const int copy_ms = taken ? 1200 : 2200;
+    rig.program().export_delay_ms = copy_ms;
+    const auto before = rig.program().exports();
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    auto busy   = rig.run(9, 64, 1'000'000, cancel);
+    require(rig.wait_for([&] { return rig.program().exports() > before; }, std::chrono::seconds(5)),
+            "no session was copied out\n" + rig.dump());
+    std::this_thread::sleep_for(std::chrono::milliseconds(5 * copy_ms)); // one copy and its rest
+    const auto copies = rig.program().exports() - before;
+    cancel->store(true, std::memory_order_release);
+    require(finished(busy), "the cancelled request did not finish\n" + rig.dump());
+    require(copies <= 2, std::string(taken ? "accepted" : "refused") + " background copies took the worker from the request: " +
+                             std::to_string(copies) + " in the time one is allowed");
+}
+
+void test_background_copies_leave_the_worker_to_requests() {
+    check_background_copies_leave_the_worker_to_requests(true);
+}
+void test_copies_the_writer_refuses_leave_the_worker_to_requests() {
+    check_background_copies_leave_the_worker_to_requests(false);
 }
 
 void test_lost_failure_reports_retry_every_missing_session() {
@@ -3058,7 +3933,77 @@ void test_prefill_batch_refuses_pacing_and_slices() {
     }
 }
 
-int main() {
+// #325: a suspend of a model that is already suspended only sets auto_resume, but it must still
+// refuse while a request is reserved. A request reserved with auto_resume on (counted, still
+// preparing its prompt) would otherwise be queued after a suspend(false) and fail "model is
+// suspended" instead of resuming the model.
+void test_a_suspend_of_a_suspended_model_waits_for_a_reserved_request() {
+    Rig rig({.chunk = 256, .lanes = 1, .suspend = true});
+    (void)rig.core().suspend(true);
+    require(rig.core().residency().state == ModelResidency::Suspended,
+            "the idle model did not suspend");
+
+    // Hold the next request inside submit(), after it is reserved and before it is queued.
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false;
+    bool release = false;
+    rig.instance().frontend.on_output_session = [&] {
+        std::unique_lock lock(mutex);
+        entered = true;
+        cv.notify_all();
+        cv.wait(lock, [&] { return release; });
+    };
+    std::optional<Result> result;
+    std::exception_ptr submit_error;
+    std::thread submitter([&] {
+        try {
+            result = rig.run(1, 300, 3);
+        } catch (...) { submit_error = std::current_exception(); }
+    });
+    bool held = false;
+    {
+        std::unique_lock lock(mutex);
+        held = cv.wait_for(lock, std::chrono::seconds(20), [&] { return entered; });
+    }
+    const auto refused = [&](bool auto_resume) {
+        try {
+            (void)rig.core().suspend(auto_resume);
+            return false;
+        } catch (const RequestError& error) {
+            return error.kind() == RequestErrorKind::Overloaded;
+        }
+    };
+    // Both refuse, as GenerationService::suspend does: one rule for every suspend. The one that
+    // would leave auto_resume on goes first, so the one that turns it off decides the request.
+    const bool refused_on  = held && refused(true);
+    const bool refused_off = held && refused(false);
+    {
+        std::lock_guard lock(mutex);
+        release = true;
+        cv.notify_all();
+    }
+    submitter.join();
+    rig.instance().frontend.on_output_session = nullptr;
+    if (submit_error) { std::rethrow_exception(submit_error); }
+    require(held, "the request never reached its preparation");
+    // Before the fix the suspend(false) went through and this request failed "model is suspended".
+    require(finished(*result), "the reserved request did not finish\n" + rig.dump());
+    require(refused_on, "suspend(true) of a suspended model went through under a reserved request");
+    require(refused_off, "suspend(false) of a suspended model went through under a reserved request");
+    require(rig.instance().resumes.load() == 1, "the reserved request did not resume the model");
+
+    // Idle again: a suspend, and a second one that only turns auto_resume off, both go through.
+    require(rig.core().suspend(true).state == ModelResidency::Suspended,
+            "the idle model did not suspend again");
+    const ResidencyStatus held_status = rig.core().suspend(false);
+    require(held_status.state == ModelResidency::Suspended && !held_status.auto_resume,
+            "an idle suspended model did not take auto_resume off");
+}
+
+// Runs every test, those whose name contains the argument, or the parts "i/n" of them (so that the
+// parts can run side by side).
+int main(int argc, char** argv) {
 #ifdef _WIN32
     // The fake Program sleeps 1 ms per decode step and the scenarios budget seconds of wall time on
     // that. Windows' default timer tick is 15.6 ms, so a 1 ms sleep takes 15.5 ms, a 3,000-token
@@ -3068,8 +4013,12 @@ int main() {
         ~TimerResolution() { timeEndPeriod(1); }
     } timer_resolution;
 #endif
-    int failures = 0;
+    int failures           = 0;
+    const std::string only = argc > 1 ? argv[1] : "";
+    int part = 0, parts = 0, index = 0;
+    const bool split = std::sscanf(only.c_str(), "%d/%d", &part, &parts) == 2 && parts > 0;
     const auto run = [&](const char* name, void (*test)()) {
+        if (split ? index++ % parts != part : std::string(name).find(only) == std::string::npos) { return; }
         try {
             test();
             std::cout << "ok   " << name << std::endl;
@@ -3079,6 +4028,8 @@ int main() {
         }
     };
     run("a request runs to completion", test_a_request_runs_to_completion);
+    run("a suspend of a suspended model waits for a reserved request",
+        test_a_suspend_of_a_suspended_model_waits_for_a_reserved_request);
     run("prefill batch runs waiting prompts together",
         test_prefill_batch_runs_waiting_prompts_together);
     run("prefill batch waits for binds that take several cycles",
@@ -3112,6 +4063,8 @@ int main() {
     run("the fit answer is not asked without the flag",
         test_the_fit_answer_is_not_asked_without_the_flag);
     run("no yield when the snapshot does not fit", test_no_yield_when_the_snapshot_does_not_fit);
+    run("a yield that loses its snapshot is counted",
+        test_a_yield_that_loses_its_snapshot_is_counted);
     run("rotation interleaves two long prefills", test_rotation_interleaves_two_long_prefills);
     run("shortest runs one long prefill at a time", test_shortest_runs_one_long_prefill_at_a_time);
     run("shortest lets a short prompt overtake a long one",
@@ -3159,6 +4112,15 @@ int main() {
         test_a_read_finished_after_the_deadline_is_not_imported);
     run("an import that throws fails only the hydration",
         test_an_import_that_throws_fails_only_the_hydration);
+    run("a read-back session waits for Host room", test_a_read_back_session_waits_for_host_room);
+    run("the wait for Host room ends with the prefill it saves",
+        test_the_wait_for_host_room_ends_with_the_prefill_it_saves);
+    run("an image larger than the tier is not waited for: Host room",
+        test_an_image_larger_than_the_tier_is_not_waited_for);
+    run("Host room nobody can give back is not waited for", test_room_nobody_can_give_back_is_not_waited_for);
+    run("a request cancelled while it waits for Host room", test_a_request_cancelled_while_it_waits_for_room);
+    run("hydration prices the selected checkpoint's upload",
+        test_hydration_prices_the_selected_checkpoints_upload);
     run("an unrelated removal does not rewrite stored sessions",
         test_an_unrelated_removal_does_not_rewrite_stored_sessions);
     run("a session the store evicted is not written back",
@@ -3169,6 +4131,36 @@ int main() {
         test_a_flush_writes_unsaved_sessions_with_idle_writes_off);
     run("lost failure reports retry every missing session",
         test_lost_failure_reports_retry_every_missing_session);
+    run("an idle session is streamed when nothing runs", test_an_idle_session_is_streamed_when_nothing_runs);
+    run("quiet mode waits for the server to be quiet", test_quiet_mode_waits_for_the_server_to_be_quiet);
+    run("a streamed write stops for a request", test_a_streamed_write_stops_for_a_request);
+    run("a session over the writer budget waits and streams",
+        test_a_session_over_the_writer_budget_waits_and_streams);
+    run("an image over the budget is not exported", test_an_image_over_the_budget_is_not_exported);
+    run("a session still being written is read back", test_a_session_still_being_written_is_read_back);
+    run("a session replaced before it is read is looked up again",
+        test_a_session_replaced_before_it_is_read_is_looked_up_again);
+    run("an image that keeps disappearing is given up", test_an_image_that_keeps_disappearing_is_given_up);
+    run("a read waits for the store's memory", test_a_read_waits_for_the_stores_memory);
+    run("a read has the writer give up its idle buffer: memory", test_a_read_has_the_writer_give_up_its_idle_buffer);
+    run("a conversation over the memory limit is not waited for",
+        test_a_conversation_over_the_memory_limit_is_not_waited_for);
+    run("a wait for memory ends", test_a_wait_for_memory_ends);
+    run("deleted store files are not waited for", test_deleted_store_files_are_not_waited_for);
+    run("damaged store files are not waited for", test_damaged_store_files_are_not_waited_for);
+    run("a hung store read is given up at the budget", test_a_hung_read_is_given_up_at_the_budget);
+    run("repeated slow store reads share one budget", test_repeated_slow_reads_share_one_budget);
+    run("a read-back source lost while waiting is read back again",
+        test_a_read_back_source_lost_while_waiting_is_read_back_again);
+    run("a source lost at every admission is given up", test_a_source_lost_at_every_admission_is_given_up);
+    run("a download is charged to the store's memory", test_a_download_is_charged_to_the_stores_memory);
+    run("a read larger than expected is charged or dropped", test_a_read_larger_than_expected_is_charged_or_dropped);
+    run("the wait for Host room outlasts a source that is lost",
+        test_the_wait_for_host_room_outlasts_a_source_that_is_lost);
+    run("a refused session does not hold back the others", test_a_refused_session_does_not_hold_back_the_others);
+    run("background copies leave the worker to requests", test_background_copies_leave_the_worker_to_requests);
+    run("copies the writer refuses leave the worker to requests",
+        test_copies_the_writer_refuses_leave_the_worker_to_requests);
     run("an export reuses the writer's spare buffer", test_an_export_reuses_the_writers_spare_buffer);
     run("a foreign image of the same id does not count as stored",
         test_a_foreign_image_of_the_same_id_does_not_count_as_stored);

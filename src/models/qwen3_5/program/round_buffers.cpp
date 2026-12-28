@@ -50,6 +50,11 @@ void validate_spec(const RoundStateSpec& spec) {
         throw std::invalid_argument(
             "RoundState DFlash draft window exceeds the decode frame domain");
     }
+    if (spec.lookup_width && (spec.backend != SpeculativeBackend::None || spec.causal_scoring ||
+                              spec.batch_capacity != 1 || spec.lookup_width < 3 ||
+                              spec.lookup_width > kMaximumConcurrency)) {
+        throw std::invalid_argument("invalid standalone lookup frame");
+    }
     if (spec.batch_capacity == 0 || spec.batch_capacity > kMaximumConcurrency) {
         throw std::invalid_argument("RoundState batch capacity must be in [1,8]");
     }
@@ -69,18 +74,18 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
     RoundStateLayout layout;
     layout.spec = spec;
     if (!spec.causal_scoring && (spec.backend == SpeculativeBackend::None || spec.mtp_plain_rounds)) {
+        const auto columns                  = std::max(spec.batch_capacity, spec.lookup_width);
         OrdinaryDecodeStateLayout& ordinary = layout.ordinary.emplace();
         ordinary.ingress =
             builder.add(sizeof(OrdinaryDecodeIngress), 256, "ordinary decode ingress");
         ordinary.egress = builder.add(sizeof(OrdinaryDecodeEgress), 256, "ordinary decode egress");
-        ordinary.logits = add_tensor(
-            builder, DType::BF16,
-            {spec.output_rows, checked_i32(spec.batch_capacity, "RoundState batch capacity")},
-            "ordinary decode logits");
-        ordinary.hidden =
+        ordinary.logits =
             add_tensor(builder, DType::BF16,
-                       {spec.hidden, checked_i32(spec.batch_capacity, "RoundState batch capacity")},
-                       "ordinary decode hidden");
+                       {spec.output_rows, checked_i32(columns, "RoundState batch capacity")},
+                       "ordinary decode logits");
+        ordinary.hidden = add_tensor(
+            builder, DType::BF16, {spec.hidden, checked_i32(columns, "RoundState batch capacity")},
+            "ordinary decode hidden");
     }
     if (!spec.causal_scoring) {
         layout.token    = add_tensor(builder, DType::I32, {1}, "step token");
@@ -127,6 +132,9 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
     const auto ingress_tensor = [&](std::size_t offset, DType dtype) {
         return Tensor(static_cast<unsigned char*>(ingress.data) + offset, dtype, {count});
     };
+    lookup_width    = Tensor(static_cast<unsigned char*>(ingress.data) +
+                                 offsetof(OrdinaryDecodeIngress, lookup_width),
+                             DType::I32, {1});
     tokens          = ingress_tensor(offsetof(OrdinaryDecodeIngress, tokens), DType::I32);
     cache_positions = ingress_tensor(offsetof(OrdinaryDecodeIngress, cache_positions), DType::I32);
     rope_positions  = ingress_tensor(offsetof(OrdinaryDecodeIngress, rope_positions), DType::I32);
@@ -274,6 +282,14 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
             builder, DType::BF16, {layout.spec.hidden, columns, batch}, "DFlash target hidden");
         decode.target_continuation_hidden = add_tensor(
             builder, DType::BF16, {layout.spec.hidden, batch}, "DFlash target continuation hidden");
+        if (layout.spec.draft_tree) {
+            decode.tree_parents =
+                add_tensor(builder, DType::I32, {columns - 1, batch}, "DFlash2 tree parents");
+            decode.tree_masks =
+                add_tensor(builder, DType::I64, {columns, batch}, "DFlash2 tree ancestor masks");
+            decode.tree_path = add_tensor(builder, DType::I32, {columns, batch}, "DFlash2 tree path");
+            decode.tree_rows = add_tensor(builder, DType::I32, {batch}, "DFlash2 tree rows");
+        }
     }
     if (layout.spec.draft_context_rows != 0) {
         layout.draft_context_rows =
@@ -378,6 +394,39 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
     }
 }
 
+MtpDecodeState MtpDecodeState::verification_view(std::uint32_t verify_drafts,
+                                                 std::uint32_t proposal_drafts) const {
+    // current_drafts is [allocated drafts, rows]; next_drafts is [rows, allocated drafts].
+    const auto allocated = static_cast<std::uint32_t>(current_drafts.ne[0]);
+    if (verify_drafts == 0 || verify_drafts > allocated || proposal_drafts == 0 ||
+        proposal_drafts > static_cast<std::uint32_t>(next_drafts.ne[1])) {
+        throw std::invalid_argument("MTP round width exceeds its allocated frame");
+    }
+    if (verify_drafts == allocated && proposal_drafts == allocated) { return *this; }
+    MtpDecodeState result = *this;
+    const auto drafts     = static_cast<std::int32_t>(verify_drafts);
+    const auto width      = drafts + 1;
+    const auto rows       = current_drafts.ne[1];
+    const auto steps      = std::max(static_cast<std::int32_t>(proposal_drafts) - 1, 1);
+    for (Tensor* tensor : {&result.target_rope_positions, &result.licensed_tokens,
+                           &result.verify_ids, &result.target_positions, &result.target_argmax,
+                           &result.alignment_ids}) {
+        *tensor = Tensor(tensor->data, tensor->dtype, {width, rows});
+    }
+    result.current_drafts =
+        Tensor(current_drafts.data, current_drafts.dtype, {drafts, rows});
+    for (Tensor* tensor : {&result.target_hidden, &result.target_logits, &result.alignment_hidden}) {
+        *tensor = Tensor(tensor->data, tensor->dtype, {tensor->ne[0], width, rows});
+    }
+    result.next_drafts = Tensor(next_drafts.data, next_drafts.dtype,
+                                {rows, static_cast<std::int32_t>(proposal_drafts)});
+    for (Tensor* tensor :
+         {&result.ar_positions, &result.ar_rope_positions, &result.ar_valid_columns}) {
+        *tensor = Tensor(tensor->data, tensor->dtype, {rows, steps});
+    }
+    return result;
+}
+
 DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeStateLayout& layout,
                                      std::uint32_t batch_capacity, std::uint32_t draft_window) {
     if (batch_capacity == 0 || batch_capacity > kMaximumConcurrency || draft_window == 0 ||
@@ -450,6 +499,12 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
     target_logits              = layout.target_logits.bind(backing);
     target_hidden              = layout.target_hidden.bind(backing);
     target_continuation_hidden = layout.target_continuation_hidden.bind(backing);
+    if (layout.tree_parents) {
+        tree_parents = layout.tree_parents->bind(backing);
+        tree_masks   = layout.tree_masks->bind(backing);
+        tree_path    = layout.tree_path->bind(backing);
+        tree_rows    = layout.tree_rows->bind(backing);
+    }
 }
 
 MtpDecodeState MtpDecodeState::narrowed(std::uint32_t k) const {
@@ -500,6 +555,12 @@ DFlashDecodeState DFlashDecodeState::narrowed(std::uint32_t k) const {
     for (Tensor* tensor : {&result.draft_tokens, &result.copy_drafts}) {
         *tensor = Tensor(tensor->data, tensor->dtype, {drafts, rows});
     }
+    if (tree_parents.data) {
+        result.tree_parents = Tensor(tree_parents.data, tree_parents.dtype, {drafts, rows});
+        for (Tensor* tensor : {&result.tree_masks, &result.tree_path}) {
+            *tensor = Tensor(tensor->data, tensor->dtype, {width, rows});
+        }
+    }
     for (Tensor* tensor : {&result.target_hidden, &result.target_logits}) {
         *tensor = Tensor(tensor->data, tensor->dtype, {tensor->ne[0], width, rows});
     }
@@ -514,7 +575,8 @@ DFlashDecodeState DFlashDecodeState::narrowed(std::uint32_t k) const {
 RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
     if (!layout.complete) { throw std::invalid_argument("RoundState layout is incomplete"); }
     if (layout.ordinary) {
-        ordinary.emplace(backing, *layout.ordinary, layout.spec.batch_capacity);
+        ordinary.emplace(backing, *layout.ordinary,
+                         std::max(layout.spec.batch_capacity, layout.spec.lookup_width));
     }
     if (layout.score_decode) {
         score_decode.emplace(backing, *layout.score_decode, layout.spec.score_decode_width);

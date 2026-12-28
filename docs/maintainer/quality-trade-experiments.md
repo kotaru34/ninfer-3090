@@ -6,7 +6,7 @@ Seven speed- or memory-for-quality trades, all **implemented, measured, and wire
 `ninfer`, `ninfer-serve`, and `ninfer-perplexity`. All default off. The two new vocabulary trades
 are memory trades first: see [Vocabulary transcoding](#vocabulary-transcoding---lm-head-q6-and---embedding-q4)
 for why `--embedding-q4 --lm-head-q6` is worth about 37K tokens of context for no measurable
-perplexity change. The [`sm_86` findings](../performance.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode)
+perplexity change. The [`sm_86` findings](../performance/measurement-log.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode)
 explain why the first two were the next levers: a decode round is bandwidth-bound at C1, and both
 of them buy bytes.
 
@@ -14,14 +14,14 @@ C8 was believed to be tensor-rate bound when `--mlp-a8-decode` was built, which 
 it. Counters since say otherwise -- tensor, L1 and DRAM all sit near 38% at 31% occupancy, so the
 round is latency-bound and operand movement, not MMA rate, is the limit. That is why the int8 route
 returned 4-6% rather than the 4.7x its instruction rate suggests; the correction and its numbers are
-in [performance.md](../performance.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode).
+in [performance.md](../performance/measurement-log.md#small-t-tensor-core-kernels-for-verify-and-cohort-decode).
 
 **Verdict, ahead of the detail below:** `--gdn-state-fp16` is a clean win — free within measurement
 noise on quality, a modest real C8 speedup, and it halves the host state image. Keep it enabled
 whenever a serving profile can spare the output-fidelity risk (which measures as none so far).
 `--lm-head-q4` is a narrower win — a real ~3% C8 gain, no measurable C1 gain on real text, at a
 quality cost (+0.69% perplexity, visibly different greedy output within the first ~50 tokens) larger
-than every KV format in [the KV table](../performance.md#choosing-a-kv-format-rtx-3090-qwen38-27b).
+than every KV format in [the KV table](../performance/measurement-log.md#choosing-a-kv-format-rtx-3090-qwen38-27b).
 It is kept as an opt-in flag because the evidence supports it winning on C8, but it should not be
 recommended as a default-on suggestion the way `--gdn-state-fp16` could be.
 
@@ -371,7 +371,7 @@ master's exact output. The flag is inert on other targets.
 The odd one out: this is the only flag here that turns a trade *off*. The integer-activation
 prefill routes are default-on because they are cheap enough to be, and the flag exists so they can
 be priced -- both arms of every number in
-[Integer activations for every registered prefill projection](../performance.md#integer-activations-for-every-registered-prefill-projection)
+[Integer activations for every registered prefill projection](../performance/measurement-log.md#integer-activations-for-every-registered-prefill-projection)
 were measured by flipping it on the same build and card.
 
 Scoring runs the prefill phase, so unlike `--mlp-a8-decode` perplexity sees these routes directly.
@@ -639,7 +639,7 @@ two-lane profile has 1.19 GiB free at 262K, so it would need a shorter context t
 2-bit copy and rescores only a short list. Applied to the 27B's Text head on decode and
 verification rounds, it would read about 0.4 GB of copy instead of the 1.27 GB Q8 head, plus the
 rows rescored exactly. Sampling would stay exact as long as every row the sampler reads (at most its
-top 20, `kSamplerCandidateCap`) is rescored.
+top 64, `kSamplerCandidateCap`) is rescored.
 
 **A fixed margin cannot be proven.** The first version rescored every row whose 2-bit score was
 within a fixed 4-logit margin of a bound on the 64th best. On a synthetic Gaussian head

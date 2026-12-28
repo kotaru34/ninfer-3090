@@ -5,7 +5,7 @@ from the ISTA DASLab GSQ-RCO IQ2_XS GGUF. The composition is lifted from Inferni
 `src/models/qwen4_exp`, Apache-2.0); the weights stay the GGUF's GGML blocks. Status and the staged
 plan are in [flash-next-plan.md](flash-next-plan.md); formats in [tensor-formats.md](tensor-formats.md).
 
-The model runs through the Program and Engine (one or two lanes) and `ninfer-serve`; the whole forward is
+The model runs through the Program and Engine (one to eight lanes) and `ninfer-serve`; the whole forward is
 also checked directly by `ninfer_qwen4_exp_forward_real_test` (one sequence, teacher-forced or
 decoding).
 
@@ -192,7 +192,7 @@ which has one type throughout.
   here because the expert cache keeps 95% of the experts beside them, accounted for +10% without drafts, +11%
   with MTP2 and +5% with DFlash2 (`--no-hc-int8`: 145.0, 208.9, 229.6). Holding the n-gram volume in RAM with
   `--ngram-ram-mib auto --ngram-flag-wait` added 1.8% with DFlash2 in another sitting. Against other engines:
-  [docs/performance.md](../performance.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06).
+  [docs/performance.md](../performance/measurement-log.md#qwen4-35b-a3b-against-other-engines-reported-rtx-3090-figures-2026-12-06).
   Not measured: quality (perplexity, KL divergence, tasks), prefill, long contexts.
 - **The rest not measured.** No speed, quality or end-to-end serve has been run on the other quants yet. Only their
   headers were checked: every one passes the converter's checks (tensor names, shapes and formats), and the
@@ -318,6 +318,14 @@ What the conversion and the engine handle for this checkpoint:
   output head and the engram rows stay Q8_0. llama.cpp's merged tensors are split back. The NextN
   block becomes the MTP drafter, whose experts stay Q8_0 and whose matrices are read as BF16. The
   engram table's padding (512 rows) is inferred from the table.
+- **A BF16 n-gram volume** (issue #771). The engram rows are Q8_0 here, from a BF16 checkpoint table.
+  `tools.convert.ngram_reencode` writes a BF16 volume of the same rows under the same volume id (checking
+  every row against the Q8_0 volume), and the engine adopts a volume's own row format when its row count and
+  id match the artifact's `ngram_table` (`ngram_table_from_header`, `LoadPlan::adopt_ngram_volume`);
+  `ple_embed` copies BF16 rows. 256-byte rows, 16 per block: a 41.0 GB volume and a 256 MiB host row cache
+  (136 MiB for Q8_0). The reporter measured no decode or prefill change on a V100; not measured on the
+  RTX 3090, whose artifacts have IQ4_NL volumes the tool does not re-encode
+  ([weight conversion](../weight-conversion.md#a-bf16-n-gram-volume-for-the-q8_0-artifact)).
 - **UD-Q8_K_XL was not picked.** Its dense projections are BF16, which run on the generic BF16 route
   and read about twice the bytes per token. Q8_0's dense projections hit the tuned Q8_0 shapes.
 - **Tokenizer and template.** Qwen4 marks `<think>` and `<tool_call>` as special tokens; they are
@@ -329,7 +337,13 @@ What the conversion and the engine handle for this checkpoint:
   select with a bin-overflow fallback, and its scratch is sized by the envelope. `ninfer_qsa_test`
   covers selection over 262K blocks, a small context in a 1M envelope and attention at position
   1,000,000. KV pages grow into expert-cache frames only as a chat grows, so a short chat at 1M keeps
-  79.3% of the experts cached (79.6% at 262K).
+  79.3% of the experts cached (79.6% at 262K). With one lane (`--max-concurrency 1`) that holds for
+  a request that leaves `max_tokens` out as well: it is admitted with its prompt and one 4,096-token
+  unit of output (at least the pool's 32,768-token base) and grows a unit at a time as it decodes
+  (issue #765; `program/lazy_kv_extent.h`). Before, its output limit was the rest of the context, so
+  admission backed the whole `--max-context` pool before the first token (the report measured 12 GiB
+  and 43% of the expert frames at 1M on a V100). With several lanes each request still backs its whole output
+  limit at admission: a growth part-way through could meet another lane's lent frames or VRAM.
 - **Vision (images and video).** Unsloth's `mmproj-BF16.gguf` is the same Qwen3.5 tower as
   Flash-Next's (27 blocks of width 1152, two temporal frames, a 2 x 2 merger, no deepstack) with the
   merger projecting to 2048, so `--mmproj` converts it unchanged and the engine runs it through
@@ -339,6 +353,19 @@ What the conversion and the engine handle for this checkpoint:
   noise) and it holds 10 MiB of VRAM between images; figures in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). `python -m tools.convert.add_mmproj BASE MMPROJ OUT` adds the
   tower to an artifact already converted, copying every base object unchanged, so the 60 GB GGUF is
   not streamed again; the vision artifact on the V100 router was made that way (39.5 GB).
+  With `--partial-ram-residency` (#764: the only mode that starts on a 32 GB Windows machine, where
+  Windows refused the full mode's single ~17 GiB pin with 22 GiB free) the frame pool lends nothing, so
+  the encode runs in a dedicated 512 MiB device buffer instead (`kPartialVisionArenaBytes`, a fixed term
+  of the device plan, so the expert cache is sized without it): the handoff at its start, held until the
+  prompt's last call as a lent handoff is, the window after it. The frontend's per-image bound
+  (`--vision-max-merged`) is lowered to the largest item that fits (`vision_arena_item_tokens`), so
+  larger images are downscaled rather than refused. Run on an RTX 3090 (WSL, 2026-12-14) with the
+  UD-IQ4_XS artifact plus Unsloth's `mmproj-BF16.gguf` grafted by `add_mmproj`: the bound is 6,641
+  merged tokens (window 483 MiB and handoff 25.8 MiB at 6,592 tokens, encoded in 2.4 s); photos of
+  768 x 1024 up to 5388 x 3368 were described correctly, two images of 5,936 tokens together encoded
+  in one pass, and two of 10,780 tokens were refused (524 MiB needed). That refusal, and the lent-frame
+  one, are `RequestError(MediaBudgetExceeded)`, so the server answers 400, not 500 (a client would
+  retry a 500). The warm-up encode takes about 0.1 s on Linux.
 - **CPU miss service.** The service now covers [2048, 512] experts and Q8_0, with an AVX2 decoder.
   `--cpu-verify-misses` and `--prefill-cpu-share` are accepted for this model. When every expert of a
   call is cached, the planning kernel returns at once (4.4 us instead of 13.8).
@@ -587,10 +614,19 @@ artifact: "return this file" from the user message and from a numbered tool resu
 491-493 of ~579 tokens copied, at most 7 a round, the window published as 7 and copy rounds kept out of the
 per-position acceptance. Without the Frontend's index the tool-result case copies 11 tokens, and the test fails.
 
+Beside MTP alone (2026-12-16): the CLI and serve now accept `--spec mtp --ngram-draft-tokens 15`; the Program already
+proposed copies in `try_speculate` for any MTP round. A copy round takes `copy_drafts()` tokens (15 on sm_70, 7
+elsewhere), but at most `kPartialCacheCopyDrafts` (7) when the VRAM expert cache holds under 95% of the routed experts
+(Flash-Next): a 16-column round there routes to several times the experts and the misses cost more than the copy saves.
+Tesla V100, greedy, byte-identical answers: Q5_K/Q6_K MTP3 edits 494-511 / 543-547 tok/s against 217 / 221; UD-Q4_K_XL
+MTP2 509 / 513 against 195 / 194; Flash-Next MTP3 76-77 / 122 against 71 / 87 (55 / 88 with 15-token rounds). Code
+and prose unchanged within 2% (`docs/performance.md`). Time decode only after the n-gram table has loaded into RAM:
+before that, rows are read from the drive.
+
 ### Fresh start fills the expert cache (Tesla V100, 2026-12-07)
 
 On a slow link (under half of x16 Gen3, such as the V100's x4 eGPU) the startup fills every free
-expert frame in the background (`expert_cache::select_refill_keys`): experts the saved state has seen
+expert frame in the background (`select_refill_keys`): experts the saved state has seen
 first, most-used first, then the rest. With no saved state, a Q5_K/Q6_K-expert requant whose 10,239
 frames hold every routed expert took **TTFT 12.6 s at a 100% expert hit rate** on the first
 16,780-token prompt, against 1 min 58 s at 7.2% before (200 W, router flags, fresh start). Warm starts
@@ -685,6 +721,30 @@ are in [tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b). What was built for it:
   logits by 2.4-3.1 (max abs) from one call, and flips one of three first tokens. The batched call
   must stay within 25% of that distance, with as many decode ids agreeing, less one flip per row.
   Measured: 2.22 / 2.42 / 2.74 batched, against 2.37 / 2.83 / 3.05 split.
+
+### Prompt processing from volta-revival-35B (Tesla V100, 2026-12-16)
+
+The `sm_70` prefill kernels and defaults of [ddominet's volta-revival-35B](https://github.com/ddominet/volta-revival-35B)
+(Apache-2.0) are ported: tensor-core expert kernels for Q5_K, Q6_K and Q8_0, QSA attention and index scoring on the
+tensor cores, FP16 dense and router projections, a chunked gated delta net, the hyper-connection kernels, and wider
+prompt calls with expert frames lent to them. Every change is gated on `NINFER_SM70`; an RTX 3090 build takes master's
+routes and defaults (NOT RUN there). Through `ninfer-serve`, one request, `NINFER_SM70_TENSOR_CORES=1`, 200 W, peak
+70 C, no thermal throttling, A B B A against master, needle-recall prose, every answer correct:
+
+| Prefill, tok/s | port | master |
+|---|---:|---:|
+| Q5_K/Q6_K-expert requant, router flags (DFlash2 K7 + n-gram 15, INT8 KV, 524,288 context, chunk 4096): 7.9K / 37.6K / 72.8K | 4,725-4,726 / **4,747-4,821** / 4,703-4,738 | 2,742-2,967 / 2,803-2,846 / 2,661-2,700 |
+| UD-Q4_K_XL, batch flags (MTP2, 8 lanes, chunk and batch tokens 4096, INT8 KV, 32,768 context): 7.9K / 28.9K | **4,800-4,840** / 4,830-4,839 | 3,142-3,165 / 2,954-2,989 |
+
+The Q5_K/Q6_K build's cold first leg at 7.9K (3,777-3,824) is left out. The Q8_0 build was not re-measured. Decode
+is unchanged to slightly better, following the drafts accepted (code / story / explainer, 256 tokens: Q5_K/Q6_K
+204-205 / 118 / 159 against 193 / 117 / 144; UD-Q4_K_XL 179 / 127 / 158 against 167 / 122.5 / 145).
+
+Quality: the port's kernels use precise `expf` and true division (with `__expf`/`__fdividef` its KL was 0.0155).
+On the router's Q5_K/Q6_K requant (router flags), against a reference with FP32 math (master with `NINFER_SM70_TENSOR_CORES=0`), 28 prompts, top 20 logprobs, the
+port's mean KL is **0.0100** and master's with the tensor cores 0.0153. On a 190-item task set (GSM8K 148, AIME25 19,
+tool calls 9) the port scores 176/190 and master 175/190. Tables and conditions in
+[tesla-v100.md](../tesla-v100.md#qwen4-35b-a3b).
 
 ### Status (synthetic checkpoints)
 
@@ -814,13 +874,26 @@ before the first steered request must already contain it).
 ## LoRA adapters
 
 `--lora NAME=DIR` loads a PEFT adapter (`models/qwen4_exp/lora.h`; the serving side is in
-[serving.md](../serving.md#lora-on-qwen38-flash-next)). The PEFT reading (settings, the safetensors
+[serving.md](../serving.md#lora-on-qwen38-flash-next-and-qwen4)). The PEFT reading (settings, the safetensors
 table, the digest) is shared with the dense models (`models/qwen3_5/load/peft.h`), as are the device
 sites (`qwen3_5::execution::LoraSite`, `LoraPacker`) and the Op (`ops::lora_apply`).
 
 - **Targets.** The three residual writers outside the routed experts:
-  `linear_attn.out_proj` (GDN layers, input 6,144), `self_attn.o_proj` (QSA layers, input 4,096) and
-  `mlp.shared_expert.down_proj` (input 640). Anything else, `target_parameters` included, refuses.
+  `linear_attn.out_proj` (GDN layers, input 6,144 on Flash-Next), `self_attn.o_proj` (QSA layers,
+  input 4,096) and `mlp.shared_expert.down_proj` (input 640), and the output head `lm_head` (input
+  hidden, output the vocabulary: `A` [r, hidden], `B` [vocab, r]). Anything else, `target_parameters`
+  included, refuses. The Qwen4 models load through the same loader (`Qwen4ExpForCausalLM`;
+  `src/models/qwen3_5/load/lora.cpp` is the Qwen3.5/3.6/3.8 loader, which still refuses the head).
+- **Head.** `LoraTable::head` is one more site after the final norm: `x` is the head's BF16 input
+  (`final_mixer`'s output, gathered to the logit columns in `run_back`), the output the FP32 logits
+  (`ops::lora_apply` takes FP32 outputs for it, one FP32 rounding of `old + B u`). `Forward::adapt_head`
+  runs it after `projection_fp32` in `run_back` (prefill's last column, single-lane decode and the
+  single-sequence MTP/DFlash2 verify: one row of `n` logit columns), `run_rows_back` (one column per
+  row) and `run_rows_verify_back` (W columns per row), each with the call's own selection, so a row
+  that selects no head adapter keeps its logits bit for bit and verification sees the adapted logits
+  plain decode sees. The MTP drafter's head (full or `--mtp-draft-vocab`) and `head_logits` (the
+  DFlash2 drafter's) stay unadapted. Its rank is padded to the table's `R` like every site; LPFchan's
+  Qwen4-35B-A3B adapter (r=37) packs to 40: 19.9 MB of BF16 `B`.
 - **Head order.** PEFT names and shapes follow the Hugging Face checkpoint, whose GDN value heads
   are grouped (value head i pairs with key head i / 3); the artifact keeps the GGUF's tiled order
   (head j pairs with key head j mod 16, see GDN above). The loader moves an `out_proj` A's columns a
@@ -878,6 +951,30 @@ the commit folds the accepted columns' records (`gdn_replay_fold`, `qsa_commit_t
 computed exactly as a one-column decode (the routes are column-invariant up to 8 columns), so the
 output equals plain greedy decoding token for token. `K` comes from Infernix's policy (the depth
 maximizing expected tokens per round cost, width cost 0.38 per draft) bounded by `--draft-tokens`.
+
+## Token log-probabilities
+
+OpenAI `logprobs` / `top_logprobs` (Chat Completions and Responses; [serving.md](../serving.md#chat-log-probabilities))
+follow the Qwen3.5 Program's convention exactly: `ops::top_logprobs` over the target's BF16 logits at each
+emitted token's position, a softmax over the raw logits of the public vocabulary, before temperature,
+presence/frequency penalties, the grammar mask and top-k/top-p/min-p. The Program enqueues it eagerly, after
+the round's sampling or acceptance and outside every captured graph, only in a round with a row whose request
+asked (`begin_logprobs`); a round with none launches nothing. Its outputs (chosen FP32, top ids and values at
+k = 20 for every logits column) sit in the io block, a few KiB.
+
+- A plain round, the prompt's first token (prefill, batched prefill, an exact hit's restored logits) and the
+  rows round take one column per row from the logits the sampler read.
+- A verification round (MTP, DFlash2 and n-gram copies share `verify`) takes column `j`'s logits against its
+  licensed token `j`, so an accepted draft carries the target's probability, never the drafter's; the row keeps
+  its first `count` columns. A round batched over lanes (`--mtp-rows-verify`) does the same per row at offset
+  `row * W` (`accept_row`).
+- After the round's synchronization `with_logprobs` reads the outputs back and gives each asking row one entry
+  per licensed token in its `PendingBatch` (`logprobs_rows.h`); the Engine keeps the committed ones.
+
+Tests: `ninfer_qwen4_exp_logprobs_rows_test` (host, the row/column mapping) and
+`ninfer_qwen4_exp_logprobs_real_test` (GPU, real artifact: every route above, greedy, alignment, the sampled
+token as the first alternative, ids unchanged by asking, an asking and a quiet lane side by side; `--dflash2 DIR`
+adds DFlash2).
 
 ## Vision tower
 

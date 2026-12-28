@@ -7,6 +7,7 @@
 #include "runtime/engine/context_cache/prefix_index.h"
 #include "runtime/engine/context_cache/recovery_loss.h"
 #include "runtime/engine/context_cache/types.h"
+#include "ninfer/card_profile.h"
 
 #include <algorithm>
 #include <array>
@@ -97,14 +98,29 @@ public:
         return transfer > UINT64_MAX - prefill ? UINT64_MAX : transfer + prefill;
     }
 
-    // Reading a stored image of `image_bytes` back into the Host tier and copying it to the
-    // device: what resuming from the durable store costs before the prefill it leaves.
+    // Reading a stored image of `image_bytes` back into the Host tier, then binding one of its
+    // checkpoints: what resuming from the durable store costs before the prefill it leaves. The
+    // read is the whole serialized image (every checkpoint it holds is read and imported); the
+    // upload is `upload`, the transfers admission makes to bind the selected checkpoint once it is
+    // Host-resident (its State image and KV pages up to its frontier, with their copy count),
+    // priced exactly as source_cost_ns prices a cache source's transfers.
+    [[nodiscard]] std::uint64_t
+    store_restore_ns(std::uint64_t image_bytes,
+                     std::span<const ContextTransferRequirement> upload) const noexcept {
+        const auto read = costs_.store_read_ns(image_bytes);
+        const auto copy = price_context_transfer_requirements(costs_, upload);
+        return read > UINT64_MAX - copy ? UINT64_MAX : read + copy;
+    }
+
+    // The same without the selected checkpoint's transfers (a Program that cannot say them before
+    // import): the whole image as one HostToDevice copy.
     [[nodiscard]] std::uint64_t store_restore_ns(std::uint64_t image_bytes) const noexcept {
-        const auto read   = costs_.store_read_ns(image_bytes);
-        const auto upload = costs_.transfer_ns(
-            ContextTransferDirection::HostToDevice,
-            TransferWork{.payload_bytes = image_bytes, .copy_operations = 1});
-        return read > UINT64_MAX - upload ? UINT64_MAX : read + upload;
+        const std::array upload{ContextTransferRequirement{
+            .resource  = ContextResourceClass::State,
+            .direction = ContextTransferDirection::HostToDevice,
+            .units     = image_bytes,
+            .work      = {.payload_bytes = image_bytes, .copy_operations = 1}}};
+        return store_restore_ns(image_bytes, upload);
     }
 
     void observe_store_read(std::uint64_t image_bytes, std::uint64_t nanoseconds) noexcept {
@@ -368,7 +384,19 @@ public:
                     }
                     if (choice.take_over) { token = owner->token; }
                 } else if (auto* shared = find_shared(choice.shared_entry)) {
-                    shared->priority = {.reused = true, .last_demand = used_at};
+                    if (shared->turn_end && !shared->continued && !shared->external_use &&
+                        same_dialogue(*shared, base.context_cache())) {
+                        // The entry at the end of a dialogue's own prompt (the OpenAI default
+                        // implicit candidate at the latest message). Its first use is that
+                        // dialogue's next turn: a resume of the dialogue, as from its own input
+                        // point, not evidence that another request shares the prefix (#769).
+                        shared->continued = true;
+                        priority          = {.reused = true, .last_demand = used_at};
+                        proven_frontier   = choice.source.reused_tokens;
+                    } else {
+                        shared->priority      = {.reused = true, .last_demand = used_at};
+                        shared->external_use = true;
+                    }
                     shared->last_used = std::chrono::steady_clock::now();
                 }
             }
@@ -396,6 +424,7 @@ public:
         owner->last_used          = std::chrono::steady_clock::now();
         owner->active            = true;
         owner->publication_order = publication_order;
+        owner->request_session   = base.context_cache().session_key;
         if (base.context_cache().session_key) { owner->lineage_session = base.context_cache().session_key; }
         replace_points(program, *owner, carried);
         prune(program);
@@ -413,18 +442,33 @@ public:
         if (summary.role == CheckpointRole::SharedPrefix) {
             if (std::none_of(shared_.begin(), shared_.end(),
                              [&](const auto& entry) { return entry.handle == handle; })) {
+                const auto* owner = find_owner(token);
                 shared_.push_back(
                     {.handle   = handle,
                      .ordinal  = ++ordinal_,
                      .priority = demand_priority(program.checkpoint_key(handle, summary.frontier)),
                      .retained_at = ++clock_,
-                     .since       = unproven_turnovers_});
+                     .since       = unproven_turnovers_,
+                     .publisher   = token,
+                     .session     = owner ? owner->request_session : std::nullopt,
+                     .turn_end    = owner && std::any_of(owner->points.begin(), owner->points.end(),
+                                                         [&](const auto& point) {
+                                                          return same_input(program, point, handle);
+                                                      })});
                 index_.insert(program, handle, summary.frontier);
             }
         } else {
             auto* owner = find_owner(token);
             if (!owner) {
                 throw std::logic_error("checkpoint publication lost continuation owner");
+            }
+            if (summary.role == CheckpointRole::InputReplay) {
+                for (auto& shared : shared_) {
+                    if (shared.publisher == token &&
+                        same_input(program, {handle, summary.role}, shared.handle)) {
+                        shared.turn_end = true;
+                    }
+                }
             }
             const auto observed = demand_priority(program.checkpoint_key(handle, summary.frontier));
             if (summary.role == CheckpointRole::InputReplay && observed.reused &&
@@ -603,8 +647,11 @@ public:
 
     [[nodiscard]] Admission capture_admission(Program&, OwnerToken owner, const Base& base,
                                               std::uint32_t frontier,
-                                              bool inherit_private = true) const {
-        const auto demand = demand_priority(base.prefix_shortlist_key(frontier));
+                                              bool inherit_private = true) {
+        auto demand = demand_priority(base.prefix_shortlist_key(frontier));
+        if constexpr (kCardProfile.price_extended_dialogue) {
+            if (!demand.reused) { demand = extended_demand(owner, base, frontier); }
+        }
         // A recurrent continuation's heat can rank its owner, but a new optional point
         // has not itself demonstrated repeat demand. Its added coverage remains bounded.
         auto priority = demand;
@@ -1362,6 +1409,8 @@ private:
         std::uint64_t request_id;
         CacheRetentionPriority priority;
         std::uint64_t observed_at;
+        // The dialogue extended_demand() credited for extending this prompt (0: none yet).
+        OwnerToken extended_by = 0;
     };
 
     void remember_demand(const DemandKey& key, std::uint64_t request_id,
@@ -1385,6 +1434,55 @@ private:
             demand_.erase(oldest);
         }
         demand_.push_back({key, request_id, adopted.value_or(CacheRetentionPriority{}), ++clock_});
+    }
+
+    // The position a demand key ends at, when the key type records one.
+    [[nodiscard]] static std::optional<std::uint32_t> key_frontier(const DemandKey& key) {
+        if constexpr (requires { key.frontier; }) {
+            return static_cast<std::uint32_t>(key.frontier);
+        } else if constexpr (requires { key.size(); }) {
+            return static_cast<std::uint32_t>(key.size());
+        } else {
+            return std::nullopt;
+        }
+    }
+
+    // Demand a capture at `frontier` has because its prompt extends a prompt an earlier request
+    // processed, which no checkpoint this request resumed from covers: another question after a
+    // document whose checkpoint was not kept, or a dialogue's next turn after its last one was
+    // refused. Such a prompt is in use, not a one-off. Without this, those captures each sat at
+    // a position nobody had asked for before (their own prompt's end), so they were priced as
+    // one-offs, and a Host tier holding older, longer one-offs refused them every turn: each
+    // turn re-read the whole document. A prompt extending what it resumed from (a refinement of
+    // a kept dialogue) gains no demand here, nor do positions this request itself captures.
+    //
+    // One dialogue per earlier prompt: a capture sits at its own prompt's end, so it serves the
+    // dialogue that extends it, not a sibling that branches off the earlier prompt (a different
+    // question after the same document). Crediting every sibling would write a checkpoint per
+    // question that no later request resumes from.
+    [[nodiscard]] CacheRetentionPriority extended_demand(OwnerToken owner, const Base& base,
+                                                         std::uint32_t frontier) {
+        CacheRetentionPriority out;
+        Demand* credited = nullptr;
+        const auto* holder   = find_owner(owner);
+        const auto covered   = holder ? holder->proven_frontier : 0U;
+        const auto& own      = base.capture_frontiers();
+        for (auto& entry : demand_) {
+            const auto at = key_frontier(entry.key);
+            if (!at || *at >= frontier || *at < covered + kExtendedDemandTokens ||
+                std::find(own.begin(), own.end(), *at) != own.end()) {
+                continue;
+            }
+            if (entry.extended_by != 0 && entry.extended_by != owner) { continue; }
+            const auto mine = base.prefix_shortlist_key(*at);
+            if (!mine || !(*mine == entry.key)) { continue; }
+            if (!out.reused || entry.observed_at > out.last_demand) {
+                out      = {.reused = true, .last_demand = entry.observed_at};
+                credited = &entry;
+            }
+        }
+        if (credited && owner != 0) { credited->extended_by = owner; }
+        return out;
     }
 
     [[nodiscard]] CacheRetentionPriority demand_priority(std::optional<DemandKey> key) const {
@@ -1414,6 +1512,7 @@ private:
         bool invalidated = false;
         std::optional<SessionKey> lineage_session;
         std::optional<SessionKey> session;
+        std::optional<SessionKey> request_session; // the adopting request's key (Shared::session)
         std::vector<Point> points;
         std::chrono::steady_clock::time_point last_used = std::chrono::steady_clock::now();
     };
@@ -1536,8 +1635,38 @@ private:
         std::uint64_t retained_at;
         bool pinned = false;
         std::uint64_t since = 0; // as Point::since
+        OwnerToken publisher = 0;
+        // The publishing request's session key, kept with the entry: the owner may be pruned, or
+        // not yet finished (which records Owner::session), when the entry is first used.
+        std::optional<SessionKey> session;
+        // Published with its dialogue's input point, at the end of that request's prompt; and
+        // whether that dialogue has since continued from it (adopt).
+        bool turn_end  = false;
+        bool continued = false;
+        // Another request has used it. Monotonic: priority.reused is a retention tier that
+        // balance_reused() may demote, so it cannot record that history.
+        bool external_use = false;
         std::chrono::steady_clock::time_point last_used = std::chrono::steady_clock::now();
     };
+
+    // Whether a request with `advice` may be the dialogue that published `shared`: not when both
+    // name a session and the sessions differ. Without a session key on either side nothing tells
+    // dialogues apart, and the first use is taken as that dialogue's next turn.
+    [[nodiscard]] static bool same_dialogue(const Shared& shared, const auto& advice) {
+        return !shared.session || !advice.session_key || *shared.session == *advice.session_key;
+    }
+
+    // Whether `point` is an input point at the same place as `shared`.
+    [[nodiscard]] static bool same_input(Program& program, const Point& point, Handle shared) {
+        if (point.role != CheckpointRole::InputReplay || !program.valid_checkpoint(point.handle) ||
+            !program.valid_checkpoint(shared)) {
+            return false;
+        }
+        const auto frontier = program.checkpoint_metadata(point.handle).frontier;
+        return frontier == program.checkpoint_metadata(shared).frontier &&
+               program.checkpoint_key(point.handle, frontier) ==
+                   program.checkpoint_key(shared, frontier);
+    }
 
     static bool contains(std::span<const Handle> handles, Handle handle) {
         return std::find(handles.begin(), handles.end(), handle) != handles.end();
@@ -1796,6 +1925,11 @@ private:
         std::vector<std::pair<std::uint32_t, Handle>> deepest_first;
     };
 
+    struct PassedEntry {
+        Handle entry;
+        std::vector<Handle> later; // the input points past it on its lineage
+    };
+
     // These facts live only until this synchronous evaluation mutates resources or yields.
     // The fixed victim cursor may outlive them; newly published points still count as fallback.
     struct Evaluation {
@@ -1816,6 +1950,10 @@ private:
         // The retained set's recovery-loss table (retained_loss).
         PreparedLoss prepared_loss;
         bool prepared_loss_tried = false;
+        // The prompt-end entries a later input point has passed (passed_prompt_ends), found once:
+        // every priced union asks, and looking them up each time cost a scan of every cached input
+        // point per entry in the union, outside what kMaxReclaimPricingWork counts.
+        mutable std::optional<std::vector<PassedEntry>> passed;
         // One Host release plan for every victim search of a reclaim (release_plan): the checkpoints
         // the reclaim excludes, and the plan over its whole cursor once built.
         std::optional<std::vector<Handle>> release_base_excluded;
@@ -1882,6 +2020,70 @@ private:
         return *evaluation.retained;
     }
 
+    // A prompt-end entry (Shared::turn_end) that no other request has used, once a later input
+    // point on its lineage survives, only serves an edit of the turn it ended: the next turn
+    // resumes from that input point. Priced by recovery loss alone it cost everything back to the
+    // previous fallback while the input point above it cost only the turn between them, so a full
+    // tier kept the old entry, released the dialogue's newest prompt, and every later turn
+    // recomputed from the old entry (#769). Releasing such an entry therefore costs one token: not
+    // zero, as losing an edit is still a loss and a release that loses nothing still goes first
+    // (as stored_loss ranks a restorable loss).
+    struct ClosedSplit {
+        std::vector<Handle> open;   // priced as before
+        std::vector<Handle> closed; // passed prompt-end entries
+    };
+
+    // The loss of releasing open and closed together, `open_loss` being open's against survivors
+    // that exclude closed.
+    [[nodiscard]] static std::uint64_t closed_split_loss(const ClosedSplit& split,
+                                                         std::uint64_t open_loss) {
+        return split.closed.empty() ? open_loss : std::max<std::uint64_t>(1, open_loss);
+    }
+
+    [[nodiscard]] ClosedSplit split_closed(Program& program, std::span<const Handle> removed,
+                                           const Evaluation& evaluation) const {
+        const auto& passed = passed_prompt_ends(program, evaluation);
+        ClosedSplit out;
+        for (const auto handle : removed) {
+            // Passed while one of the later input points survives this release.
+            const bool closed = std::any_of(passed.begin(), passed.end(), [&](const auto& entry) {
+                return entry.entry == handle &&
+                       std::any_of(entry.later.begin(), entry.later.end(),
+                                   [&](const auto point) { return !contains(removed, point); });
+            });
+            (closed ? out.closed : out.open).push_back(handle);
+        }
+        return out;
+    }
+
+    // The unused prompt-end entries (Shared::turn_end) below a later input point on their lineage,
+    // each with those points.
+    [[nodiscard]] const std::vector<PassedEntry>& passed_prompt_ends(Program& program,
+                                                                     const Evaluation& evaluation) const {
+        if (evaluation.passed) { return *evaluation.passed; }
+        auto& out = evaluation.passed.emplace();
+        for (const auto& shared : shared_) {
+            if (!shared.turn_end || shared.pinned || shared.external_use || shared.priority.reused ||
+                !program.valid_checkpoint(shared.handle)) {
+                continue;
+            }
+            const auto frontier = program.checkpoint_metadata(shared.handle).frontier;
+            const auto key      = program.checkpoint_key(shared.handle, frontier);
+            PassedEntry entry{.entry = shared.handle, .later = {}};
+            for (const auto& owner : owners_) {
+                for (const auto& point : owner.points) {
+                    if (point.role == CheckpointRole::InputReplay && program.valid_checkpoint(point.handle) &&
+                        program.checkpoint_metadata(point.handle).frontier > frontier &&
+                        program.checkpoint_key(point.handle, frontier) == key) {
+                        entry.later.push_back(point.handle);
+                    }
+                }
+            }
+            if (!entry.later.empty()) { out.push_back(std::move(entry)); }
+        }
+        return out;
+    }
+
     [[nodiscard]] std::uint64_t recovery_loss(Program& program, std::span<const Handle> removed,
                                               std::span<const Handle> kept,
                                               const Evaluation& evaluation) const {
@@ -1913,12 +2115,18 @@ private:
             } else if (const auto* prepared = retained_loss(program, evaluation)) {
                 // The survivors here are the retained set less `sources`, which is what the
                 // prepared table answers without rebuilding and sorting the set per candidate.
-                facts.loss = stored_loss(sources, (*prepared)(sources, {}));
+                const auto split = split_closed(program, sources, evaluation);
+                facts.loss       = closed_split_loss(
+                    split, split.open.empty()
+                                     ? 0
+                                     : stored_loss(sources, (*prepared)(split.open, split.closed)));
             } else {
-                facts.loss = stored_loss(
-                    sources, recovery_loss(program, sources,
-                                           action_survivors(program, sources, facts, evaluation),
-                                           evaluation));
+                const auto split = split_closed(program, sources, evaluation);
+                facts.loss       = closed_split_loss(
+                    split, stored_loss(sources, recovery_loss(program, split.open,
+                                                                    action_survivors(program, sources,
+                                                                                     facts, evaluation),
+                                                                    evaluation)));
             }
         }
         return *facts.loss;
@@ -1986,7 +2194,9 @@ private:
     }
 
     // Recovery loss is counted in prompt tokens to recompute. A loss the store can restore costs
-    // its read and upload instead: the same tokens, scaled by restore time over prefill time.
+    // its read and upload instead: the same tokens, scaled by restore time over prefill time. The
+    // upload stays priced on the whole stored bytes: they can be several images (one per holder),
+    // and which checkpoint a later request would resume from is not known here.
     [[nodiscard]] std::uint64_t stored_loss(std::span<const Handle> sources,
                                             std::uint64_t loss) const {
         if (loss == 0) { return 0; }
@@ -2154,7 +2364,8 @@ private:
             if (sources.empty()) { sources.push_back(*admission.checkpoint); }
             auto other = std::vector<Handle>(kept.begin(), kept.end());
             std::erase_if(other, [&](auto handle) { return contains(sources, handle); });
-            return recovery_loss(program, sources, other, evaluation);
+            const auto split = split_closed(program, sources, evaluation);
+            return closed_split_loss(split, recovery_loss(program, split.open, other, evaluation));
         }
         return 0;
     }
@@ -2192,7 +2403,11 @@ private:
             if (const auto* prepared = retained_loss(program, evaluation)) {
                 auto sources = admission->sources;
                 if (sources.empty()) { sources.push_back(*admission->checkpoint); }
-                return (*prepared)(sources, gone) > loss;
+                const auto split = split_closed(program, sources, evaluation);
+                auto absent      = split.closed;
+                absent.insert(absent.end(), gone.begin(), gone.end());
+                const auto saved = split.open.empty() ? 0 : (*prepared)(split.open, absent);
+                return closed_split_loss(split, saved) > loss;
             }
         }
         const auto kept = preserving ? retained(program, evaluation)
@@ -2387,6 +2602,17 @@ private:
         return admission.frontier - fallback;
     }
 
+    // The loss commit_release books for `handles` when the quote did not carry one.
+    [[nodiscard]] std::uint64_t committed_loss(Program& program,
+                                               std::span<const Handle> handles) const {
+        const auto split = split_closed(program, handles, Evaluation{});
+        return closed_split_loss(
+            split, stored_loss(handles, split.open.empty()
+                                            ? 0
+                                            : program.checkpoint_recovery_loss(
+                                                  split.open, surviving(program, handles))));
+    }
+
     void commit_release(Program& program, std::span<const Handle> handles, ReclaimCursor& cursor,
                         std::optional<std::uint64_t> quoted_loss = std::nullopt) {
         if (handles.empty()) { return; }
@@ -2394,13 +2620,9 @@ private:
             throw std::logic_error("cache release lacks waiting-source revocation rights");
         }
         notify_releasing(program, handles);
-        const auto loss =
-            cursor.gain_limit && !superseded_only(handles)
-                ? (quoted_loss
-                       ? *quoted_loss
-                       : stored_loss(handles, program.checkpoint_recovery_loss(
-                                                  handles, surviving(program, handles))))
-                : 0;
+        const auto loss = cursor.gain_limit && !superseded_only(handles)
+                              ? (quoted_loss ? *quoted_loss : committed_loss(program, handles))
+                              : 0;
         for (const auto handle : handles) {
             if (!erase(program, handle, cursor.rights)) {
                 throw std::logic_error("quoted cache release changed before commit");
@@ -2850,6 +3072,9 @@ private:
     // Shared anchors whose retirement a waiting request's hold refused; retried when a hold ends.
     std::vector<Handle> retire_deferred_;
     static constexpr std::size_t kDemandCapacity = 256;
+    // Uncovered tokens an earlier prompt must add for a later one extending it to count as
+    // demand: chat framing and a common system prompt are shorter.
+    static constexpr std::uint32_t kExtendedDemandTokens = 1024;
     std::vector<Demand> demand_;
     std::uint64_t clock_   = 0;
     std::uint64_t ordinal_ = 0;

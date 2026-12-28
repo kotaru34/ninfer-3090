@@ -44,6 +44,9 @@ For the longest context shared by two lanes instead, `NINFER_SPEC=mtp ./run.sh q
 MTP profile at 262,144 tokens with a smaller prefill chunk: slower decode, more
 context.
 
+For several users at once, `NINFER_CONCURRENCY=4 ./run.sh qwen38-27b`: from three lanes the server drafts with MTP by
+itself, which is faster there, and shares one pool of about 330,000 tokens, up to 131,072 each.
+
 `./run.sh qwen38-27b int8` and `./run.sh qwen38-27b c8` are the older INT8 profiles — one user at
 65,536 tokens, and eight concurrent users at 8,192 each.
 
@@ -71,7 +74,7 @@ API key blank.
 | `ninfer_bench` | throughput benchmark against the public Engine route |
 | `download-model.sh` | pinned, resumable artifact downloads with verification |
 | `run.sh` | serving profiles: `run.sh <model> [profile]` |
-| `profiles/` | each profile's fixed flags, as `ninfer-serve --config` files that `run.sh` passes |
+| `profiles/` | the `int8` and `c8` sets, and the list of options the launcher passes on |
 | `LICENSE` | NInfer's licence (Apache-2.0) |
 | `THIRD_PARTY_NOTICES.txt` | the notice for the ported conversation projector (hermes-vcc-engine, Apache-2.0) |
 | `SHA256SUMS.txt` | checksums for every file in this directory and in `profiles/` |
@@ -86,8 +89,8 @@ for every profile.
 
 | profile | also reads |
 |---|---|
-| `run.sh <model>` (`tuned`) | `NINFER_CONTEXT`, `NINFER_CONCURRENCY`, `NINFER_KV_CAPACITY`, `NINFER_KV_DTYPE`, `NINFER_SPEC` (27B: `dflash2`, `mtp`, `none`; 35B: `mtp`, `none`), `NINFER_VISION`, `NINFER_VISION_RESIDENCY`, `NINFER_DRAFT_TOKENS`, `NINFER_PREFILL_CHUNK`, `NINFER_HOST_CONTEXT_MIB` (pinned host RAM for the context cache, default 8192), `NINFER_FALLBACK` (`off` makes the profile's context exact instead of fitting it to free GPU memory) |
-| `run.sh qwen38-27b int8`, `run.sh qwen38-27b c8` | nothing further; every serving flag is fixed |
+| `run.sh <model>` (`tuned`) | `NINFER_CONTEXT`, `NINFER_CONCURRENCY`, `NINFER_KV_CAPACITY`, `NINFER_KV_DTYPE`, `NINFER_SPEC` (27B and Glimmer: `dflash2`, `none`, and `mtp` for the 27B; 35B: `mtp`, `none`), `NINFER_VISION`, `NINFER_VISION_RESIDENCY`, `NINFER_DRAFT_TOKENS`, `NINFER_PREFILL_CHUNK`, `NINFER_HOST_CONTEXT_MIB` (pinned host RAM for the context cache, default 8192), `NINFER_FALLBACK` (`off` makes the profile's context exact instead of fitting it to free GPU memory); `NINFER_PRINT_SETTINGS=on` prints the settings and stops |
+| `run.sh qwen38-27b int8`, `run.sh qwen38-27b c8` | the same; one you set replaces the fixed value |
 | `download-model.sh <model>` | `NINFER_MODEL_DIR`, `NINFER_SKIP_SHA256`; `NINFER_NGRAM_DIR` (qwen38-flash-next: the folder for the n-gram volume) |
 
 > `NINFER_HOST=0.0.0.0` exposes the server to your network **unauthenticated**. The launchers bind

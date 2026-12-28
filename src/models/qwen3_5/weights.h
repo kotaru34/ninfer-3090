@@ -73,12 +73,18 @@ struct DenseWeights {
 
 struct MoeWeights {
     WeightId router, shared_score;
+    // MiniCPM5's FP32 e_score_correction_bias [experts]; unset for Qwen3.5-MoE (softmax routing).
+    WeightId router_bias;
     std::vector<DenseWeights> experts;
     DenseWeights shared;
 };
 
 struct BlockWeights {
+    // post_attention_norm is the norm before the FFN (Qwen's name; Glimmer's pre_feedforward_layernorm).
+    // Glimmer's sandwich norms also normalize the attention output and the FFN output before each joins the
+    // residual; the two are unset (invalid) for Qwen3.5.
     WeightId input_norm, post_attention_norm;
+    WeightId attention_output_norm, ffn_output_norm;
     std::variant<AttentionWeights, GdnWeights> mixer;
     std::variant<DenseWeights, MoeWeights> ffn;
 };
@@ -111,10 +117,14 @@ struct VisionBlockWeights {
 };
 
 struct VisionWeights {
-    WeightId patch_embedding, patch_embedding_bias, position_embedding;
+    WeightId patch_embedding, position_embedding;
+    std::optional<WeightId> patch_embedding_bias;
+    std::optional<NormWeights> pre_norm;
     std::vector<VisionBlockWeights> layers;
     NormWeights merger_norm;
-    WeightId merger_fc1, merger_fc1_bias, merger_fc2, merger_fc2_bias;
+    WeightId merger_fc1, merger_fc2;
+    std::optional<WeightId> merger_fc1_bias, merger_fc2_bias; // absent with an adapter
+    std::optional<WeightId> projection;                       // the adapter's projection
 };
 
 struct DraftAttentionWeights {

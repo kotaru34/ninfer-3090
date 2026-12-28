@@ -1,4 +1,6 @@
 #include "serve/operational_log.h"
+#include "serve/serving_profile.h"
+#include "ninfer/kv_format.h"
 
 #include "product/logging/pretty_format.h"
 #include "product/speculative_options.h"
@@ -111,26 +113,6 @@ const char* protocol_name(std::string_view protocol) noexcept {
     if (protocol == "openai_responses_input_tokens") { return "openai-input-tokens"; }
     if (protocol == "anthropic_count_tokens") { return "anthropic-count-tokens"; }
     return "http";
-}
-
-const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
-    switch (storage) {
-    case ninfer::KvCacheStorage::BFloat16:
-        return "bf16";
-    case ninfer::KvCacheStorage::Int8Group64:
-        return "int8";
-    case ninfer::KvCacheStorage::Fp8E4M3Row256:
-        return "fp8";
-    case ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
-        return "rk8v4";
-    case ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value:
-        return "rk4v4";
-    case ninfer::KvCacheStorage::Nvfp4Group16:
-        return "nvfp4";
-    case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:
-        return "k8v4";
-    }
-    return "unknown";
 }
 
 const char* kv_capacity_mode_name(ninfer::KvCapacityMode mode) noexcept {
@@ -430,6 +412,17 @@ OperationalRecord render_throughput(const ThroughputReport& report) {
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
 
+std::optional<OperationalRecord> render_yield_snapshot_losses(const ThroughputReport& report) {
+    const auto now    = report.current.prefill_yield_snapshot_losses;
+    const auto before = report.previous.prefill_yield_snapshot_losses;
+    if (now <= before) { return std::nullopt; }
+    std::ostringstream out;
+    out << "prefill yield lost its snapshot | " << (now - before) << " pause"
+        << (now - before == 1 ? "" : "s") << " (" << now << " total) | the paused prefill "
+        << "recomputes its progress; output is unaffected | this is a bug, please report it";
+    return OperationalRecord{.severity = OperationalSeverity::Warning, .message = out.str()};
+}
+
 OperationalLog::OperationalLog(std::shared_ptr<spdlog::logger> logger)
     : logger_(std::move(logger)) {}
 
@@ -502,6 +495,7 @@ void OperationalLog::response_failure(std::uint64_t request_id,
 
 void OperationalLog::throughput(const ThroughputReport& report) const {
     write(render_throughput(report));
+    if (const auto lost = render_yield_snapshot_losses(report)) { write(*lost); }
 }
 
 void OperationalLog::http_failure(std::string_view endpoint, const RequestFailure& failure,
@@ -522,7 +516,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
 
     logger_->info("capacity | KV {} tokens, {}, {} | pages {}/{} | runtime {} | free {}",
                   product::format_pretty_count(memory.kv_capacity),
-                  memory.kv_layers.empty() ? std::string(kv_cache_name(memory.kv_cache))
+                  memory.kv_layers.empty() ? std::string(ninfer::kv_format_name(memory.kv_cache))
                                            : "per-layer " + ninfer::format_kv_layer_spec(memory.kv_layers),
                   kv_capacity_mode_name(memory.kv_capacity_mode),
                   product::format_pretty_count(memory.kv_capacity_page_groups),
@@ -700,7 +694,8 @@ render_setting_sources(const std::map<std::string, std::string>& sources) {
     };
     (void)group("cli");
     for (const auto& [flag, source] : sources) {
-        if (source != "default") { group(source).push_back(flag); }
+        // The tuned settings get a line of their own, with their values.
+        if (source != "default" && source != kTunedSettingsSource) { group(source).push_back(flag); }
     }
     std::ostringstream out;
     out << "settings";

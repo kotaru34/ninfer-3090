@@ -144,7 +144,8 @@ public:
 
     // Model residency (EngineOptions::suspend; throws std::invalid_argument when it is off). A
     // suspend gives the model's device memory back to the GPU while the Engine is idle and refuses
-    // (RequestError Overloaded) otherwise; it never cancels work. A resume maps the memory again at
+    // (RequestError Overloaded) otherwise, also when the model is already suspended and the call
+    // would only change `auto_resume`; it never cancels work. A resume maps the memory again at
     // the same addresses and restores weights and retained state. A generation request that
     // arrives while suspended resumes the model first, unless `auto_resume` is false (then it fails
     // as Unavailable). `auto_resume` left empty takes EngineOptions::suspend.auto_resume.
@@ -171,5 +172,19 @@ private:
 // Whether the model in `artifact` takes video input once loaded with vision (LoadSummary::takes_video), read from
 // the artifact without loading it, for discovery that answers before a load. False for Inkling-2.
 [[nodiscard]] bool artifact_takes_video(const std::filesystem::path& artifact) noexcept;
+
+// Whether the model in `artifact` can be suspended (EngineOptions::suspend), read from the artifact without loading it.
+// True for an artifact it cannot read: loading it says what is wrong.
+[[nodiscard]] bool artifact_supports_suspend(const std::filesystem::path& artifact) noexcept;
+
+// The lanes (EngineOptions::max_concurrency) a front end should ask for when its user names none, read from the artifact
+// without loading it: 4 for NemoChonk, which batches decode across lanes; 1 for every other model, and for an
+// artifact it cannot read.
+[[nodiscard]] std::uint32_t artifact_default_max_concurrency(const std::filesystem::path& artifact) noexcept;
+
+// The MTP drafts a round a server should ask for when its user names no speculation (SpeculativeOptions with
+// backend_by_default), read from the artifact without loading it: 2 for NemoChonk serving one request at a time, when the
+// artifact has its MTP layer; 0 (none) otherwise, for every other model, and for an artifact it cannot read.
+[[nodiscard]] std::uint32_t artifact_default_mtp_drafts(const std::filesystem::path& artifact, std::uint32_t max_concurrency) noexcept;
 
 } // namespace ninfer

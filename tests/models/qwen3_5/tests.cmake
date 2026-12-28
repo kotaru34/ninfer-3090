@@ -21,6 +21,114 @@ ninfer_add_test(ninfer_qwen3_5_inkling2_tokenizer_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_model_loading ninfer::json)
 
+# Muse Glimmer 1.5's frontend (docs/maintainer/glimmer-model.md, "Frontend"), host only. STANDALONE: each compiles
+# the frontend sources it exercises, which the bundled ninfer_tests also links through the model runtime.
+# The tokenizer test compares with the real files only when NINFER_GLIMMER_TOKENIZER_DIR names them.
+ninfer_add_test(ninfer_glimmer_tokenizer_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_tokenizer.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tokenizer.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/glimmer_output.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/framed_output.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_text ninfer::json)
+
+# The NemoChonk tokenizer test compares with the converted files only when NINFER_NEMOCHONK_TOKENIZER_DIR names them.
+ninfer_add_test(ninfer_nemochonk_tokenizer_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_tokenizer.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tokenizer.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_text ninfer::json)
+
+ninfer_add_test(ninfer_mistral5_chat_template_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mistral5_chat_template.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/chat_template.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/prompt_layout.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/preparation_control.cpp"
+          "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_jinja ninfer_text ninfer::json)
+
+ninfer_add_test(ninfer_glimmer_chat_template_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_chat_template.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/chat_template.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/prompt_layout.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/preparation_control.cpp"
+          "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_jinja ninfer_text ninfer::json)
+
+ninfer_add_test(ninfer_glimmer_output_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_output.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/glimmer_output.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/framed_output.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/mistral_output.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/output_session.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/reasoning_loop.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tool_call_parser.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tool_contract.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tokenizer.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_grammar ninfer_text ninfer::json)
+
+ninfer_add_test(ninfer_qwen3_5_nanbeige_tokenizer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nanbeige_tokenizer.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_model_loading ninfer::json)
+
+# Mistral 5 (NemoChonk) output decoding, host only; compares with the converted tokenizer only when
+# NINFER_NEMOCHONK_TOKENIZER_DIR names it, and uses a toy tokenizer otherwise.
+ninfer_add_test(ninfer_mistral5_output_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mistral5_output.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/mistral_output.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/framed_output.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/glimmer_output.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/output_session.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/reasoning_loop.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tool_call_parser.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tool_contract.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tokenizer.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_grammar ninfer_text ninfer::json)
+
+# The Frontend for NemoChonk (Mistral 5) on the host: prompts against mistral_common's ids, the model card's
+# sampling, and output sessions. Compares with the converted tokenizer only when NINFER_NEMOCHONK_TOKENIZER_DIR
+# names it. STANDALONE with the frontend sources, so it builds without the kernels.
+set(_ninfer_frontend "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend")
+ninfer_add_test(ninfer_nemochonk_frontend_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nemochonk_frontend.cpp"
+          "${_ninfer_frontend}/frontend.cpp" "${_ninfer_frontend}/output_session.cpp"
+          "${_ninfer_frontend}/reasoning_loop.cpp" "${_ninfer_frontend}/chat_template.cpp"
+          "${_ninfer_frontend}/preparation_control.cpp" "${_ninfer_frontend}/bundled_templates.cpp"
+          "${_ninfer_frontend}/prompt_layout.cpp" "${_ninfer_frontend}/digest.cpp" "${_ninfer_frontend}/graft.cpp"
+          "${_ninfer_frontend}/control_vector.cpp" "${_ninfer_frontend}/processor.cpp"
+          "${_ninfer_frontend}/media_cache.cpp" "${_ninfer_frontend}/tool_call_parser.cpp"
+          "${_ninfer_frontend}/glimmer_output.cpp" "${_ninfer_frontend}/framed_output.cpp"
+          "${_ninfer_frontend}/mistral_output.cpp" "${_ninfer_frontend}/tool_contract.cpp"
+          "${_ninfer_frontend}/tool_grammar.cpp" "${_ninfer_frontend}/tokenizer.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/registry.cpp"
+          "${PROJECT_SOURCE_DIR}/src/runtime/engine/public_types.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_media_decode ninfer_jinja ninfer_grammar ninfer_xgrammar ninfer_text ninfer_core ninfer_artifact
+            ninfer::json)
+if(TARGET ninfer_nemochonk_frontend_test)
+  include(${PROJECT_SOURCE_DIR}/cmake/EmbedFile.cmake)
+  target_include_directories(ninfer_nemochonk_frontend_test PRIVATE "${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp")
+  target_include_directories(ninfer_nemochonk_frontend_test SYSTEM PRIVATE
+    "${PROJECT_SOURCE_DIR}/third_party/xgrammar/3rdparty/picojson")
+  ninfer_embed_file(ninfer_nemochonk_frontend_test "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen3_6.jinja"
+                    qwen3_6_chat_template)
+  ninfer_embed_file(ninfer_nemochonk_frontend_test "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen3_8.jinja"
+                    qwen3_8_chat_template)
+endif()
+
 ninfer_add_test(ninfer_qwen3_5_graft_loader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_graft_loader.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
@@ -120,8 +228,25 @@ ninfer_add_test(ninfer_qwen3_5_score_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_score_real.cpp"
   LIBRARIES ninfer_engine)
 
+# Standalone: the symbol wrapping must not reach any other test.
+ninfer_add_test(ninfer_qwen3_5_registered_host_memory_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_registered_host_memory.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_engine)
+if(NOT MSVC)
+  target_compile_definitions(ninfer_qwen3_5_registered_host_memory_test PRIVATE NINFER_TEST_LINK_WRAP=1)
+  target_link_options(ninfer_qwen3_5_registered_host_memory_test PRIVATE
+    "LINKER:--wrap=cudaHostAlloc"
+    "LINKER:--wrap=cudaHostRegister")
+endif()
+
 ninfer_add_test(ninfer_qwen3_5_vision_workspace_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_workspace.cpp"
+  LIBRARIES ninfer_model_runtime ninfer_engine)
+
+# Muse Glimmer 1.5's tower on the real artifact against transformers' FP32 forward. Needs
+# NINFER_GLIMMER_VISION_GOLDEN, the output of tools/glimmer/vision_golden.py.
+ninfer_add_test(ninfer_qwen3_5_glimmer_vision_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_glimmer_vision_real.cpp"
   LIBRARIES ninfer_model_runtime ninfer_engine)
 
 ninfer_add_test(ninfer_qwen3_5_vision_overlay_real_test
@@ -173,6 +298,10 @@ ninfer_add_test(ninfer_qwen3_5_wide_batch_real_test
 ninfer_add_test(ninfer_qwen3_5_ngram_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_ngram_real.cpp"
   LIBRARIES ninfer_engine ninfer::json)
+# The same copies beside MTP, which drafts and verifies through its own round code.
+ninfer_test_command(ninfer_qwen3_5_ngram_real_command ninfer_qwen3_5_ngram_real_test)
+add_test(NAME ninfer_qwen3_5_mtp_ngram_real_test
+  COMMAND ${ninfer_qwen3_5_ngram_real_command} mtp)
 
 # Token log-probabilities under ordinary, MTP and DFlash2 + n-gram decoding: one aligned entry per
 # generated token, greedy tokens equal their own top alternative (which ties each speculative verify
@@ -212,6 +341,12 @@ ninfer_add_test(ninfer_qwen3_5_graft_real_test
 # cache identity (NINFER_TEST_LORA_REFERENCE compares with a PEFT run).
 ninfer_add_test(ninfer_qwen3_5_lora_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_lora_real.cpp"
+  LIBRARIES ninfer_engine ninfer::json)
+
+# The same for Muse Glimmer 1.5, which has its own LoRA sites and no MTP: ordinary and DFlash2 with
+# n-gram copies, and prefix-cache separation and reuse. Needs NINFER_TEST_LORA as well.
+ninfer_add_test(ninfer_qwen3_5_glimmer_lora_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_glimmer_lora_real.cpp"
   LIBRARIES ninfer_engine ninfer::json)
 
 # Batched prefill (--prefill-batch-tokens): eight concurrent prompts, ordinary and MTP, against
@@ -334,7 +469,9 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_grammar_real_test
   ninfer_qwen3_5_tools_real_test
   ninfer_qwen3_5_score_real_test
+  ninfer_qwen3_5_registered_host_memory_test
   ninfer_qwen3_5_vision_workspace_test
+  ninfer_qwen3_5_glimmer_vision_real_test
   ninfer_qwen3_5_vision_overlay_real_test
   ninfer_qwen3_5_dflash2_real_test
   ninfer_qwen3_5_adaptive_draft_real_test
@@ -343,6 +480,7 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_mtp_batch_window_eager_real_test
   ninfer_qwen3_5_wide_batch_real_test
   ninfer_qwen3_5_ngram_real_test
+  ninfer_qwen3_5_mtp_ngram_real_test
   ninfer_qwen3_5_logprobs_real_test
   ninfer_qwen3_5_context_rows_real_test
   ninfer_qwen3_5_dflash_prefill_real_test
@@ -350,6 +488,7 @@ set(ninfer_qwen3_5_real_tests
   ninfer_qwen3_5_dflash_real_test
   ninfer_qwen3_5_graft_real_test
   ninfer_qwen3_5_lora_real_test
+  ninfer_qwen3_5_glimmer_lora_real_test
   ninfer_qwen3_5_prefill_batch_real_test
   ninfer_qwen3_5_control_vector_real_test
   ninfer_qwen3_5_value_centring_real_test
@@ -455,3 +594,10 @@ add_test(NAME ninfer_qwen3_5_tool_schema_oracle_test
     "PYTHONUTF8=1" "NINFER_TOOL_PROBE=$<TARGET_FILE:ninfer_qwen3_5_tool_constraints_test>"
     ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_tool_schema.py")
 
+
+ninfer_add_test(ninfer_qwen3_5_minicpm5_tokenizer_test
+  STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_minicpm5_tokenizer.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/frontend/tokenizer.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_text ninfer::json)

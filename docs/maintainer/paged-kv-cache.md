@@ -179,6 +179,10 @@ MTP 的额外 pages 只覆盖每条 active row 在一个 speculative round 中�
 ### 3.5 Host capacity
 
 StateImage、Main KV 和 selected backend KV 共用 startup-fixed pinned `HostContextArena`。
+其 backing 是 `RegisteredHostBuffer`：Linux 上为经 `cudaHostRegister` 注册的私有匿名内存（内核 compaction 会
+跳过被 pin 的匿名页，却会反复尝试迁移 `cudaHostAlloc` 的共享页），注册被拒绝时及 Windows 上退回
+`cudaHostAlloc`。注册内存的 Device 地址与 Host 地址不同：`cudaMemcpy*` 使用 Host 地址，kernel 读取必须经
+`cudaHostGetDevicePointer` 取得地址（`DeviceKVPagePool::describe_from_host` 即如此）。
 `HostKVArena` 在同一 backing 上提供 typed KV allocations；每个 allocation 携带自己的 page layout。
 Host capacity 按实际 packed bytes 和 extent geometry 计费，不扩大 Device capacity 或单 sequence context
 ceiling。输入、请求 ledger 与其他 CPU 数据有各自的生命周期，不计入这个物理 context backing。
@@ -653,6 +657,14 @@ Wrapper 验证 Tensor dtype、geometry、closed strides、table shape和executio
 - read domain 不超过该 sequence 的 frozen valid frontier；
 - writable K/V code 与 scale 在 frontier publication 前全部完成；
 - selected table rows 在 GPU unit 内稳定。
+
+Sliding-window layers (`CausalAttentionWindow`, registered only for the causal
+`[D,Hq,Hkv]=[128,32,2]` BF16 profile, Muse Glimmer 1.5): a query at position `p` reads only
+`[max(0, p-window+1), p]`. The BF16 routes skip whole key tiles before a window instead of masking
+them and zero-stage the rows of a straddling tile that lie outside it, so a call reads no row
+outside the union of its live queries' windows, and only the logical blocks intersecting that union
+need to be materialized. The split partition and workspace are planned from the windowed key range
+(at most `W + window + one key tile`), not the context.
 
 ### 10.4 Direct paged execution
 

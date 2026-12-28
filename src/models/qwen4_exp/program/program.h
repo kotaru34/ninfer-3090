@@ -118,6 +118,7 @@ using CheckpointHandle   = qwen3_5::CheckpointHandle;
 using CheckpointMetadata = qwen3_5::CheckpointMetadata;
 using CheckpointSummary  = qwen3_5::CheckpointSummary;
 using CheckpointImage    = qwen3_5::CheckpointImage;
+using CheckpointImageStream = qwen3_5::CheckpointImageStream;
 using ImportedCheckpoints = qwen3_5::ImportedCheckpoints;
 using SourceCandidate    = qwen3_5::SourceCandidate;
 using BindingReservation = qwen3_5::BindingReservation;
@@ -199,7 +200,8 @@ public:
           rows_(other.rows_), row_count_(std::exchange(other.row_count_, 0)),
           tokens_(std::exchange(other.tokens_, {})), timing_(std::exchange(other.timing_, {})),
           constraint_failed_(other.constraint_failed_), counts_(other.counts_),
-          stride_(std::exchange(other.stride_, 1U)), speculative_(std::exchange(other.speculative_, false)) {}
+          stride_(std::exchange(other.stride_, 1U)), speculative_(std::exchange(other.speculative_, false)),
+          token_logprobs_(std::move(other.token_logprobs_)) {}
     PendingBatch& operator=(PendingBatch&&)      = delete;
     PendingBatch(const PendingBatch&)            = delete;
     PendingBatch& operator=(const PendingBatch&) = delete;
@@ -214,6 +216,11 @@ public:
     [[nodiscard]] std::uint32_t row_stride() const noexcept { return stride_; }
     [[nodiscard]] bool constraint_failed(std::size_t row) const { return constraint_failed_.at(row); }
     [[nodiscard]] bool token_domain_failed(std::size_t) const noexcept { return false; }
+    // The log-probabilities of the row's licensed tokens, in order, when its request asked for them (one entry per
+    // licensed token); empty otherwise. The Engine takes the entries of the tokens it commits.
+    [[nodiscard]] std::span<const runtime::TokenLogprobs> token_logprobs(std::size_t row) const {
+        return token_logprobs_.at(row);
+    }
     [[nodiscard]] runtime::ExecutionTiming execution_timing() const noexcept { return timing_; }
 
 private:
@@ -227,6 +234,7 @@ private:
     std::array<std::int32_t, kMaximumConcurrency> counts_{};
     std::uint32_t stride_ = 1;
     bool speculative_     = false;
+    std::array<std::vector<runtime::TokenLogprobs>, kMaximumConcurrency> token_logprobs_;
 
     friend struct detail::ContractAccess;
 };
@@ -340,6 +348,13 @@ struct PhysicalUsageSnapshot {
 // Device memory a Program allocates besides its expert frames, from the options and the model's
 // configuration alone, so startup checks it before the weights are read. The constructor
 // allocates exactly these sizes.
+// Image input with --partial-ram-residency: the size of the dedicated device buffer images encode in
+// (ProgramDevicePlan::vision_arena). The streamed tower's staging takes about 130 MiB of it; the rest
+// holds one item's encode workspace and the prompt's handoff (4 KiB per image token at hidden 2048).
+// Larger images are downscaled to fit (execution::vision_arena_item_tokens, whose bound startup
+// prints), and a prompt whose images together do not fit is refused.
+inline constexpr std::uint64_t kPartialVisionArenaBytes = 512ULL << 20;
+
 struct ProgramDevicePlan {
     std::uint32_t kv_pages = 0;
     std::uint64_t kv        = 0; // KV pages and block table backed at startup (the elastic pool's base)
@@ -386,6 +401,10 @@ struct ProgramDevicePlan {
     // --spec dflash2 --draft-model: the DFlash2 drafter's weights, state, workspace and taps
     // (DFlash2Drafter::device_bytes; 0 without it).
     std::uint64_t dflash2 = 0;
+    // Image input with --partial-ram-residency (whose frame pool lends nothing): the device buffer
+    // every encode runs in, the prompt's handoff at its start and the encode window after it
+    // (kPartialVisionArenaBytes; 0 otherwise, the encode borrowing expert frames instead).
+    std::uint64_t vision_arena = 0;
     // The context cache's endpoint staging (with a pinned Host tier): copies of a finished lane's
     // state image that the tier is written from in the background (plan_endpoint_staging; 0 when
     // prefix reuse is off).
@@ -397,7 +416,7 @@ struct ProgramDevicePlan {
     [[nodiscard]] std::uint64_t fixed_bytes() const noexcept {
         return kv + workspace + staging + state + io + residency + speculation + shared_expert_workspace +
                mtp_constrained_masks + mtp_draft_probs + hot_embedding + cpu_misses + hc_int8_bytes +
-               steering + lora + ngram_flag_wait + mtp_draft_head + dflash2 + endpoint_staging;
+               steering + lora + ngram_flag_wait + mtp_draft_head + dflash2 + endpoint_staging + vision_arena;
     }
 };
 
@@ -419,6 +438,9 @@ struct ProgramOptions {
     std::uint32_t ngram_keepalive_ms = 40;
     // FlashNextOptions::ngram_ram_bytes as the RAM ledger fitted it (0: off).
     std::uint64_t ngram_ram_bytes = 0;
+    // What --ngram-ram-mib asked for, at most the whole table (0: off). What the ledger did not fit of it is
+    // kept in the expert RAM slots partial RAM residency has not used yet (NgramVolume::borrow).
+    std::uint64_t ngram_ram_wanted = 0;
     // The expert cache's saved state: read at startup to fill the frames (warm start), written at
     // shutdown and, between requests, every 10 minutes. Empty: no warm start. The identity names
     // the artifact the state belongs to.
@@ -504,7 +526,9 @@ struct ProgramOptions {
     // its committed output) is searched for its last ngram_min_match or more tokens; when they occurred before, the
     // round verifies the tokens that followed there, at most min(N, 7) (an 8-column verification, which is exact:
     // greedy output stays plain greedy output), instead of the drafter's proposal. A request whose copies keep
-    // missing asks for a longer match (NgramCopyBackoff). Requires MTP (mtp_draft_tokens) and one lane; the
+    // missing asks for a longer match (NgramCopyBackoff). Requires MTP (mtp_draft_tokens). With several lanes a copy
+    // round runs when its row decodes alone (the single-sequence round), as MTP's own drafts do; the index, the
+    // history and the backoff are the lane's. The
     // verification is planned for max(mtp_draft_tokens, min(N, 7)) drafts, while MTP and DFlash2 keep their own.
     std::uint32_t ngram_draft_tokens = 0;
     std::uint32_t ngram_min_match    = 12;
@@ -513,7 +537,9 @@ struct ProgramOptions {
     // the host work moves; the rows, the drafts and the output are unchanged.
     bool ngram_prefetch = false;
     // Image input: the model loaded its vision tower. Prompts with media encode it into frames lent
-    // by the expert cache (its io words are planned only when set).
+    // by the expert cache (its io words are planned only when set); with partial_ram_residency, whose
+    // pool lends no frames, into a dedicated device buffer of kPartialVisionArenaBytes instead
+    // (ProgramDevicePlan::vision_arena).
     bool vision = false;
     // The context cache's pinned Host tier (checkpoints for prefix reuse), sized by the startup RAM
     // ledger. Without an NVMe tier it holds every checkpoint (0: no prefix reuse); with one it is
@@ -521,7 +547,8 @@ struct ProgramOptions {
     std::uint64_t context_cache_bytes = 0;
     // The context cache's NVMe tier (program/nvme_tier.h): a scratch file of this many bytes at
     // context_nvme_path holds every checkpoint, created at startup and removed at exit; 0: none.
-    // Its pinned bounce buffer (both halves) is context_bounce_bytes.
+    // Its pinned bounce buffer (both halves) is context_bounce_bytes; the drain of captures too large
+    // for its RAM frames has one of its own, half that size.
     std::uint64_t context_nvme_bytes = 0;
     std::filesystem::path context_nvme_path;
     // The tier's file, opened where the tier was planned (beside the RAM ledger, before the weights
@@ -630,7 +657,26 @@ struct ProgramOptions {
     // The saved expert state the startup already read for the placement (its counts seed the LFRU);
     // empty: the Program reads `expert_state` itself.
     std::shared_ptr<const expert_cache::SavedState> partial_state;
+    // Dedicated tail frames of the expert pool reserved for async copy-engine DMA prefill streaming
+    // under --partial-ram-residency (0 disables; even count).
+    std::uint32_t partial_stream_ring_frames = 0;
 };
+
+// Reads NINFER_PARTIAL_STREAM_RING_FRAMES (0 when unset/disabled), clamped to [0, 2 * experts] even.
+[[nodiscard]] std::uint32_t partial_stream_ring_frames(const TextConfig& config, bool partial) noexcept;
+// NINFER_PARTIAL_ELASTIC_KV (on in sm_70 builds, opt-in elsewhere; 0 or 1 overrides): elastic VMM KV growth and
+// shrink with --partial-ram-residency, so short prompts hold the extra KV headroom as VRAM expert frames while the
+// RAM slots are sized for the full KV.
+[[nodiscard]] bool partial_elastic_kv_enabled() noexcept;
+// NINFER_PARTIAL_WIDE_LEND (on in sm_70 builds, opt-in elsewhere; 0 or 1 overrides): wide prefill calls borrow
+// frames (workspace and DMA ring) under --partial-ram-residency, writing VRAM-only experts back to RAM, and return
+// them for decode at once.
+[[nodiscard]] bool partial_wide_lend_enabled() noexcept;
+// Reads NINFER_FULL_CACHE_WIDE_MIN (default 8192; 0 off): the prompt tokens from which a cache holding
+// every expert still lends frames for wide prefill calls.
+[[nodiscard]] std::int32_t full_cache_wide_min() noexcept;
+// Reads NINFER_WIDE_CHUNK (default 16384 in sm_70 builds, 8192 elsewhere; rounded down to a multiple of 128).
+[[nodiscard]] std::int32_t configured_wide_chunk() noexcept;
 
 // --ngram-flag-wait: whether a round runs as one graph that waits for its n-gram rows (true) or in
 // two parts around the host's row read, as off. Only with the option and CUDA graphs on, and once
@@ -649,6 +695,11 @@ struct NgramFlagPlan {
     std::uint64_t pinned = 0;
 };
 [[nodiscard]] NgramFlagPlan plan_ngram_flag_wait(const ProgramOptions& options) noexcept;
+// The image buffer of --partial-ram-residency with --vision (ProgramDevicePlan::vision_arena):
+// kPartialVisionArenaBytes then, 0 otherwise (images borrow expert frames, or there are none).
+[[nodiscard]] constexpr std::uint64_t plan_vision_arena(const ProgramOptions& options) noexcept {
+    return options.vision && options.partial_ram_residency ? kPartialVisionArenaBytes : 0;
+}
 
 // --gdn-async-commit: whether a verification commit runs its GDN replay fold on the fold stream
 // (true) or on the device stream as before. Only a commit the row continues from (`terminal`
@@ -828,6 +879,9 @@ public:
                    bool consume_source                              = false,
                    std::span<const CheckpointHandle> private_points = {},
                    std::span<const CheckpointHandle> retired_points = {}) const;
+    // The transfers inspect_source would report for a checkpoint at `frontier` imported from a
+    // stored image (qwen3_5::Program::stored_checkpoint_transfers): its state image and its pages.
+    [[nodiscard]] std::vector<runtime::ContextTransferRequirement> stored_checkpoint_transfers(std::uint32_t frontier) const;
     [[nodiscard]] qwen3_5::PrefixShortlistKey checkpoint_key(CheckpointHandle, std::uint32_t frontier) const;
     [[nodiscard]] runtime::ContextResourceUsage checkpoint_footprint(std::span<const CheckpointHandle>) const;
     [[nodiscard]] CheckpointSummary checkpoint_summary(CheckpointHandle checkpoint) const;
@@ -953,6 +1007,11 @@ public:
                                                      const std::optional<PreparedSessionKey>& session,
                                                      std::string_view binding,
                                                      std::vector<std::uint8_t> buffer = {}) const;
+    // The same image as a stream (qwen3_5::CheckpointImageStream), so the context store can write it
+    // a chunk at a time: read it to its end, or drop it, before this Program does anything else.
+    [[nodiscard]] std::unique_ptr<CheckpointImageStream> stream_checkpoints(std::span<const CheckpointHandle> points,
+                                                                          const std::optional<PreparedSessionKey>& session,
+                                                                          std::string_view binding) const;
     [[nodiscard]] std::size_t checkpoint_image_host_bytes(std::span<const std::uint8_t> image, std::string_view binding) const;
     [[nodiscard]] std::optional<ImportedCheckpoints> import_checkpoints(std::span<const std::uint8_t> image,
                                                                         std::string_view binding);
