@@ -9,7 +9,10 @@
 2 src/core/evictable_weight_pool.cu
 1 src/core/registered_host_buffer.cpp
 1 src/models/dflash2/program.cpp
-2 src/models/qwen4_exp/program/program.cpp
+# Tethys retains two existing direct CUDA Graph instantiation/OOM recovery diagnostics
+# from 0210032d3. Preserve their emergency-triage record across this integration;
+# migration of these two records to typed operational events is separate work.
+4 src/models/qwen4_exp/program/program.cpp
 1 src/ops/linear_attention/gated_delta_net/common.cuh
 10 src/product/logging/logging.cpp
 2 src/runtime/engine/qwen4_exp_instance.cpp
