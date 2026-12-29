@@ -38,10 +38,9 @@ using bf16 = __nv_bfloat16;
 constexpr int kD        = kQsaHeadDim;
 constexpr int kR        = kQsaBlockTokens;
 constexpr int kTop      = kQsaTopBlocks;
-constexpr int kWarps    = 4;
+constexpr int kWarps    = kQsaSplitWarps;
 constexpr int kThreads  = 32 * kWarps;
-constexpr int kTile     = 16; // tokens per warp tile
-constexpr int kMaxTiles = (kQsaMaxAttended + kTile - 1) / kTile;
+constexpr int kTile     = kQsaSplitTile; // tokens per warp tile
 constexpr int kCodeRow  = kD + 16;   // bytes per staged code row (bank-conflict-free fragments)
 constexpr int kQRow     = kD + 16;   // FP16 elements per staged query row
 constexpr int kGroups   = kD / 64;   // scale groups per row
@@ -689,7 +688,7 @@ __device__ __forceinline__ void hmma8_m8n8k4(float (&d)[8], unsigned a0, unsigne
 #endif
 }
 
-constexpr int kHmma8Rows       = 8;
+constexpr int kHmma8Rows       = kQsaHmma8Rows;
 constexpr int kHmma8QRowBytes  = 2 * kD;                                    // 512 B
 constexpr int kHmma8Scratch    = (kHmma8Rows * kTile + kHmma8Rows) * 4;     // 544 B
 constexpr int kHmma8StageBytes = kTile * kD + kTile * 8 + kTile * 8;        // 4,352 B (shared K/V + scales)
@@ -1116,7 +1115,7 @@ void launch_split(const Tensor& q, const Tensor& positions, const Tensor& select
     const int tokens = q.ne[2];
     const dim3 grid(static_cast<unsigned>(plan.splits), kHkv, static_cast<unsigned>(tokens));
 #if defined(NINFER_SM70)
-    if constexpr (kHq / kHkv <= kHmma8Rows) {
+    if constexpr (qsa_hmma8_geometry(kHq, kHkv)) {
         if (sm70_tensor_cores_enabled()) {
             launch_attention_hmma8<kHq, kHkv>(grid, static_cast<const bf16*>(q.data),
                                               static_cast<const std::int32_t*>(positions.data),
@@ -1150,31 +1149,10 @@ void launch_split(const Tensor& q, const Tensor& positions, const Tensor& select
 
 } // namespace
 
-QsaAttentionPlan qsa_attention_plan(std::int32_t tokens, std::int32_t kv_heads, std::int32_t multiprocessor_count) {
-    // Columns x KV heads that already fill the SMs run unsplit; otherwise split the key list so
-    // that about two CTAs land on every SM, keeping at least one tile per warp. Calls of at most
-    // kQsaColumnInvariantTokens columns take the one-column split, so a column's splits, and with
-    // them its bits, are those of a one-column decode call (a speculative verification of a few
-    // columns reproduces plain decode exactly).
-    QsaAttentionPlan plan;
-    const std::int32_t ctas = (tokens <= kQsaColumnInvariantTokens ? 1 : tokens) * kv_heads;
-#if defined(NINFER_SM70)
-    // On Volta HMMA split (3 CTAs/SM), capping column-invariant splits at 16 (15 splits @ 9 tiles/split)
-    // aligns T=8 (240 CTAs = 1 wave) and T=16 (480 CTAs = 2 waves), halving partial HBM2 & merge work
-    // while keeping T=1..16 100% column-invariant.
-    const std::int32_t max_splits =
-        (tokens <= kQsaColumnInvariantTokens && sm70_tensor_cores_enabled()) ? 16 : (kMaxTiles + kWarps - 1) / kWarps;
-#else
-    const std::int32_t max_splits = (kMaxTiles + kWarps - 1) / kWarps;
-#endif
-    if (ctas >= multiprocessor_count) {
-        plan.splits = 1;
-    } else {
-        plan.splits = std::clamp((2 * multiprocessor_count + ctas - 1) / ctas, 1, max_splits);
-    }
-    plan.tiles_per_split = (kMaxTiles + plan.splits - 1) / plan.splits;
-    plan.splits          = (kMaxTiles + plan.tiles_per_split - 1) / plan.tiles_per_split;
-    return plan;
+QsaAttentionPlan qsa_attention_plan(std::int32_t tokens, std::int32_t query_heads,
+                                    std::int32_t kv_heads, std::int32_t multiprocessor_count) {
+    return qsa_split_geometry(tokens, query_heads, kv_heads, multiprocessor_count,
+                              kQsaMaxAttended, kQsaColumnInvariantTokens, sm70_tensor_cores_enabled());
 }
 
 std::size_t qsa_attention_partial_bytes(std::int32_t tokens, std::int32_t query_heads,

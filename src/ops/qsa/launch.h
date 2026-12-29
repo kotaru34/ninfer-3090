@@ -6,6 +6,7 @@
 
 #include "ninfer/card_profile.h"
 #include "ninfer/ops/qsa.h"
+#include "ops/qsa/attention_plan.h"
 
 #include <cuda_runtime.h>
 
@@ -102,15 +103,9 @@ void qsa_sliced_select_launch(const Tensor& index_q, const Tensor& positions,
 // Attention calls of at most this many columns split each column as a one-column call does.
 inline constexpr std::int32_t kQsaColumnInvariantTokens = kCardProfile.qsa_column_invariant_columns;
 
-struct QsaAttentionPlan {
-    std::int32_t splits          = 1; // key-list splits per (column, KV head)
-    std::int32_t tiles_per_split = 0; // 16-token tiles per split
-};
-
-// The split plan of a call of `tokens` columns over `kv_heads` KV heads (one CTA per column, KV head
-// and split).
-[[nodiscard]] QsaAttentionPlan qsa_attention_plan(std::int32_t tokens, std::int32_t kv_heads,
-                                                  std::int32_t multiprocessor_count);
+// The split plan of a call of `tokens` columns over the actual Q/KV head geometry.
+[[nodiscard]] QsaAttentionPlan qsa_attention_plan(std::int32_t tokens, std::int32_t query_heads,
+                                                  std::int32_t kv_heads, std::int32_t multiprocessor_count);
 
 [[nodiscard]] std::size_t qsa_attention_partial_bytes(std::int32_t tokens, std::int32_t query_heads,
                                                       const QsaAttentionPlan& plan);

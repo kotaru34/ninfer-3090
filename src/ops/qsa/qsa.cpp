@@ -222,7 +222,7 @@ std::size_t qsa_attention_workspace_capacity_bytes(AttentionHeadGeometry heads,
     require_execution(execution);
     std::size_t bytes = 0;
     for (std::int32_t tokens = min_tokens; tokens <= max_tokens; ++tokens) {
-        const QsaAttentionPlan plan = qsa_attention_plan(tokens, heads.kv_heads, execution.multiprocessor_count);
+        const QsaAttentionPlan plan = qsa_attention_plan(tokens, heads.query_heads, heads.kv_heads, execution.multiprocessor_count);
         bytes = std::max(bytes, align256(qsa_attention_partial_bytes(tokens, heads.query_heads, plan)));
         // Every wider extent runs the unsplit wide route, which needs no scratch.
         if (plan.splits == 1) { break; }
@@ -270,7 +270,7 @@ void qsa_attention(const Tensor& q, const Tensor& positions, const Tensor& selec
     require(contiguous(cache.block_table, DType::I32) && cache.block_table.numel() >= 1,
             "cache block_table must be contiguous I32 [pages]");
 
-    const QsaAttentionPlan plan = qsa_attention_plan(tokens, hkv, execution.multiprocessor_count);
+    const QsaAttentionPlan plan = qsa_attention_plan(tokens, hq, hkv, execution.multiprocessor_count);
     if (plan.splits == 1) {
         if (sm70_tensor_cores_enabled()) {
             qsa_attention_wide_hmma_launch(q, positions, selected, counts, scale, cache, out,

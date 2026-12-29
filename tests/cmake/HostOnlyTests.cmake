@@ -24,6 +24,7 @@ set(NINFER_HOST_ONLY_TESTS
   ninfer_qwen3_5_minicpm5_tokenizer_test
   ninfer_nemochonk_tokenizer_test
   ninfer_card_profile_test
+  ninfer_qsa_split_plan_test
   ninfer_chunked_reservation_test
   ninfer_cli_dispatch_test
   ninfer_kv_format_test

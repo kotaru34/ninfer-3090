@@ -262,6 +262,9 @@ foreach(op IN ITEMS ple projection_fp32 projection_q8 requantize rows)
     LIBRARIES ninfer_ops)
 endforeach()
 
+ninfer_add_test(ninfer_qsa_split_plan_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_split_plan.cpp")
+
 # Query-sparse attention: index query, pooled keys, block selection and attention, each against its
 # FP64 or exact oracle. `--small` runs the quick subset used under compute-sanitizer.
 ninfer_add_op_test(ninfer_qsa_test
